@@ -25,6 +25,28 @@ function fixture() {
   return { devices, links };
 }
 
+function branchedFixture() {
+  const devices = [{ id: "root", name: "sternpunkt", status: "up" }];
+  const links = [];
+  for (let n = 0; n < 8; n++) {
+    const id = `switch-${n}`;
+    devices.push({ id, name: id, status: "up" });
+    links.push({ from: "root", to: id, status: "confirmed" });
+  }
+  for (const [id, parent] of [["vx2-a", "switch-7"], ["vx2-b", "vx2-a"], ["kvm", "switch-1"]]) {
+    devices.push({ id, name: id, status: "up" });
+    links.push({ from: parent, to: id, status: "confirmed" });
+  }
+  for (const parent of [...devices]) {
+    for (let n = 0; n < (parent.id === "switch-2" ? 18 : 3); n++) {
+      const id = `${parent.id}-endpoint-${n}`;
+      devices.push({ id, name: id, device_type: "endpoint", status: "observed" });
+      links.push({ from: parent.id, to: id, status: "confirmed" });
+    }
+  }
+  return { devices, links };
+}
+
 function harness(snapshot = fixture(), post) {
   const elements = new Map();
   const timers = new Map();
@@ -177,4 +199,53 @@ test("cleanup fits a large map inside the available viewport, including below th
   assert.ok(h.state.topologyPan.y >= 0);
   assert.ok(h.state.topologyPan.x + width * zoom <= stage.clientWidth);
   assert.ok(h.state.topologyPan.y + height * zoom <= stage.clientHeight);
+});
+
+test("wide viewports send deep branches left and right, keeping endpoint zones separated", async () => {
+  const snapshot = branchedFixture();
+  const h = harness(snapshot);
+  await h.clean();
+  const positions = h.state.topologyPositions;
+  assert.ok(positions["switch-7"].x < positions.root.x);
+  assert.ok(positions["vx2-a"].x < positions["switch-7"].x);
+  assert.ok(positions["vx2-b"].x < positions["vx2-a"].x);
+  assert.ok(Math.abs(positions["vx2-b"].y - positions.root.y) < 0.001);
+  assert.ok(positions.kvm.x > positions["switch-1"].x);
+  const map = new Map(snapshot.devices.map((device) => [device.id, device]));
+  const bounds = h.context.getTopologyBounds(positions, [...map.keys()], map, 240, 260);
+  assert.ok((bounds.maxX - bounds.minX) / (bounds.maxY - bounds.minY) > 1.5);
+  for (let i = 0; i < snapshot.devices.length; i++) {
+    for (let j = i + 1; j < snapshot.devices.length; j++) {
+      const a = snapshot.devices[i], b = snapshot.devices[j];
+      const p = positions[a.id], q = positions[b.id];
+      const sizeA = h.context.getTopologyLayoutNodeSize(a.id, map, 240, 260);
+      const sizeB = h.context.getTopologyLayoutNodeSize(b.id, map, 240, 260);
+      assert.ok(p.x + sizeA.width <= q.x || q.x + sizeB.width <= p.x
+        || p.y + sizeA.height <= q.y || q.y + sizeB.height <= p.y, `${a.id} overlaps ${b.id}`);
+    }
+  }
+  assert.deepEqual(copy(h.state.snapshot.links), snapshot.links);
+});
+
+test("branch allocation is deterministic regardless of inventory and link order", async () => {
+  const snapshot = branchedFixture();
+  const h = harness(snapshot);
+  await h.clean();
+  const reordered = harness({ devices: [...snapshot.devices].reverse(), links: [...snapshot.links].reverse() });
+  await reordered.clean();
+  assert.deepEqual(copy(reordered.state.topologyPositions), copy(h.state.topologyPositions));
+});
+
+test("portrait viewports reserve the vertical axis for deep branches and fit the whole map", async () => {
+  const h = harness(branchedFixture());
+  h.render();
+  const stage = h.elements.get("showcaseMap");
+  stage.clientWidth = 390;
+  stage.clientHeight = 844;
+  await h.clean();
+  const positions = h.state.topologyPositions;
+  assert.ok(Math.abs(positions["vx2-b"].x - positions.root.x) < 0.001);
+  assert.ok(positions["vx2-b"].y < positions["vx2-a"].y);
+  assert.ok(h.state.topologyLogicalSize.width * h.state.topologyZoom <= stage.clientWidth);
+  assert.ok(h.state.topologyLogicalSize.height * h.state.topologyZoom <= stage.clientHeight);
 });

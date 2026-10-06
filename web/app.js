@@ -2350,7 +2350,7 @@ function placeSatelliteGroup(children, parent, side, positions, cursor, options)
 }
 
 function placeEndpointZone(children, parentId, rootId, positions, options) {
-  const { rootCenter, cardWidth, cardHeight, endpointRadius, endpointSpread, deviceMap } = options;
+  const { rootCenter, cardWidth, cardHeight, endpointRadius, endpointRingSpacing, endpointSpread, deviceMap } = options;
   const parent = positions[parentId];
   if (!parent || !children.length) return;
   const ordered = [...children].sort(compareTopologyDeviceIds(deviceMap));
@@ -2368,7 +2368,7 @@ function placeEndpointZone(children, parentId, rootId, positions, options) {
     const group = ordered.slice(offset, offset + maxPerRing);
     const spread = Math.min(Math.PI * 1.48, endpointSpread + group.length * 0.09);
     const step = group.length > 1 ? spread / (group.length - 1) : 0;
-    const radius = endpointRadius + ring * (cardHeight * 0.9);
+    const radius = endpointRadius + ring * endpointRingSpacing;
     group.forEach((id, index) => {
       const angle = baseAngle - spread / 2 + step * index;
       positions[id] = {
@@ -2413,6 +2413,7 @@ function computeShowcaseTopologyLayout(devices, links, width, height, cardWidth,
   const margin = 240;
   const baseCoreRadius = clamp(Math.min(width, height) * 1.25, 900, 1260);
   const endpointRadius = clamp(cardWidth + 180, 400, 470);
+  const endpointRingSpacing = Math.max(cardHeight * 0.9, Math.hypot(cardWidth * 0.86, cardHeight * 0.62) + 24);
   const endpointSpread = Math.PI * 1.08;
   const positions = {};
 
@@ -2444,9 +2445,34 @@ function computeShowcaseTopologyLayout(devices, links, width, height, cardWidth,
   const rootId = getTopologyRootId(coreIds, coreAdjacency, deviceMap);
   const { parentByCore, levels } = getCoreTree(rootId, coreIds, validLinks, deviceMap);
   const firstLevel = (levels[1] || []).sort(compareTopologyDeviceIds(deviceMap));
+  const branchByCore = new Map(firstLevel.map((id) => [id, id]));
+  const branchSize = new Map(firstLevel.map((id) => [id, { depth: 1, devices: 1 + (childrenByParent.get(id)?.length || 0) }]));
+  levels.slice(2).forEach((level, index) => {
+    level.forEach((id) => {
+      const branchId = branchByCore.get(parentByCore.get(id));
+      if (!branchId) return;
+      branchByCore.set(id, branchId);
+      const size = branchSize.get(branchId);
+      size.depth = Math.max(size.depth, index + 2);
+      size.devices += 1 + (childrenByParent.get(id)?.length || 0);
+    });
+  });
+  const horizontal = width >= height;
+  const branchVectors = firstLevel.map((_, index) => firstLevel.length <= 6
+    ? zoneVector(index, firstLevel.length)
+    : radialVector(index, firstLevel.length));
+  // Reserve the longest usable axis for deep branches instead of sending alphabetic chains downward.
+  branchVectors.sort((a, b) => {
+    const priority = horizontal ? Math.abs(b.x) - Math.abs(a.x) : Math.abs(b.y) - Math.abs(a.y);
+    if (Math.abs(priority) > 0.001) return priority;
+    return horizontal ? a.x - b.x || a.y - b.y : a.y - b.y || a.x - b.x;
+  });
+  firstLevel.sort((a, b) => branchSize.get(b).depth - branchSize.get(a).depth
+    || branchSize.get(b).devices - branchSize.get(a).devices
+    || compareTopologyDeviceIds(deviceMap)(a, b));
   const largestSatelliteGroup = Math.max(1, ...[...childrenByParent.values()].map((children) => new Set(children).size));
   const satelliteRings = Math.max(1, Math.ceil(largestSatelliteGroup / 8));
-  const outerSatelliteRadius = endpointRadius + (satelliteRings - 1) * cardHeight * 0.9;
+  const outerSatelliteRadius = endpointRadius + (satelliteRings - 1) * endpointRingSpacing;
   const desiredZoneSpacing = outerSatelliteRadius * 2 + cardWidth * 0.86;
   const radialSpacing = firstLevel.length > 1
     ? desiredZoneSpacing / (2 * Math.sin(Math.PI / firstLevel.length))
@@ -2461,7 +2487,7 @@ function computeShowcaseTopologyLayout(devices, links, width, height, cardWidth,
   const zoneByCore = new Map([[rootId, { x: 0, y: 0 }]]);
 
   firstLevel.forEach((id, index) => {
-    const vector = firstLevel.length <= 6 ? zoneVector(index, firstLevel.length) : radialVector(index, firstLevel.length);
+    const vector = branchVectors[index];
     zoneByCore.set(id, vector);
     positions[id] = {
       x: rootCenter.x + vector.x * coreRadius - cardWidth / 2,
@@ -2518,6 +2544,7 @@ function computeShowcaseTopologyLayout(devices, links, width, height, cardWidth,
       cardWidth,
       cardHeight,
       endpointRadius,
+      endpointRingSpacing,
       endpointSpread,
       deviceMap
     });
