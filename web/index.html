@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>NetWatch Light</title>
-    <link rel="stylesheet" href="/assets/styles.css?v=add-host-centered-1" />
+    <link rel="stylesheet" href="/assets/styles.css?v=monitor-search-stable-cards-2" />
   </head>
   <body class="presentation-mode is-home">
     <div class="presentation-shell" id="presentationShell">
@@ -77,17 +77,33 @@
           <h2>Every switch, every interface, in view.</h2>
         </header>
 
-        <div class="devices-view-toggle" aria-label="Monitor view mode">
-          <button class="devices-view-button is-active" type="button" id="devicesCarouselViewButton" data-monitor-view="carousel" aria-label="Carousel view" title="Carousel view" aria-pressed="true">
-            <span class="view-icon view-icon-carousel" aria-hidden="true">
-              <i></i><i></i><i></i>
-            </span>
+        <div class="devices-monitor-tools">
+          <button class="devices-view-button devices-search-button" id="devicesSearchButton" type="button" aria-label="Search devices" title="Search devices" aria-expanded="false" aria-controls="devicesSearchPanel">
+            <!-- Lucide Search and X icons, ISC license. -->
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/></svg>
           </button>
-          <button class="devices-view-button" type="button" id="devicesGridViewButton" data-monitor-view="grid" aria-label="Grid view" title="Grid view" aria-pressed="false">
-            <span class="view-icon view-icon-grid" aria-hidden="true">
-              <i></i><i></i><i></i><i></i>
-            </span>
-          </button>
+          <div class="devices-view-toggle" aria-label="Monitor view mode">
+            <button class="devices-view-button is-active" type="button" id="devicesCarouselViewButton" data-monitor-view="carousel" aria-label="Carousel view" title="Carousel view" aria-pressed="true">
+              <span class="view-icon view-icon-carousel" aria-hidden="true">
+                <i></i><i></i><i></i>
+              </span>
+            </button>
+            <button class="devices-view-button" type="button" id="devicesGridViewButton" data-monitor-view="grid" aria-label="Grid view" title="Grid view" aria-pressed="false">
+              <span class="view-icon view-icon-grid" aria-hidden="true">
+                <i></i><i></i><i></i><i></i>
+              </span>
+            </button>
+          </div>
+          <form class="devices-search-panel" id="devicesSearchPanel" role="search" hidden>
+            <label for="devicesSearchInput">Search devices</label>
+            <div class="devices-search-field">
+              <input id="devicesSearchInput" type="search" placeholder="Name, IP or MAC" autocomplete="off" spellcheck="false" />
+              <button class="devices-search-clear" id="devicesSearchClear" type="button" aria-label="Clear search" title="Clear search" hidden>
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+              </button>
+            </div>
+            <span id="devicesSearchCount" role="status" aria-live="polite"></span>
+          </form>
         </div>
 
         <div class="devices-carousel" id="devicesCarousel">
@@ -238,6 +254,6 @@
     <span id="backendState" hidden>Connecting</span>
     <span id="eventStreamState" hidden>WebSocket pending</span>
 
-    <script src="/assets/app.js?v=automatic-polling-1" type="module"></script>
+    <script src="/assets/app.js?v=monitor-search-stable-cards-2" type="module"></script>
   </body>
 </html>

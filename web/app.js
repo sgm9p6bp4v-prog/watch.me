@@ -20,6 +20,7 @@ const appState = {
   panningMap: null,
   selectedDeviceIndex: 0,
   monitorViewMode: window.localStorage?.getItem("netwatch.monitorViewMode") === "grid" ? "grid" : "carousel",
+  monitorSearchQuery: "",
   deviceCarouselDrag: null,
   deviceCarouselSuppressClick: false,
   historyDeviceId: "",
@@ -85,7 +86,7 @@ const presentationParts = {
   ops: document.getElementById("dashboardOpsGrid"),
   cards: document.getElementById("presentationDashboardCards"),
   deviceHeader: document.querySelector(".devices-showcase-header"),
-  deviceToggle: document.querySelector(".devices-view-toggle"),
+  deviceToggle: document.querySelector(".devices-monitor-tools"),
   carousel: document.getElementById("devicesCarousel"),
   carouselControls: document.querySelector(".devices-carousel-controls")
 };
@@ -476,6 +477,47 @@ function stateLabel(value) {
 
 function getDevices() {
   return appState.snapshot.devices;
+}
+
+function getMonitorDevices() {
+  const query = appState.monitorSearchQuery.trim().toLowerCase();
+  if (!query) return getDevices();
+  const macQuery = /^[a-f0-9:.\s-]+$/i.test(query) ? query.replace(/[^a-f0-9]/g, "") : "";
+  return getDevices().filter((device) => {
+    const macs = getDeviceMacCandidates(device);
+    const values = [device.name, device.ip, device.vendor, device.model, device.description, device.device_type, device.id, ...macs];
+    return values.some((value) => String(value || "").toLowerCase().includes(query))
+      || (macQuery.length >= 4 && macs.some((mac) => normalizeMacKey(mac).includes(macQuery)));
+  });
+}
+
+function setMonitorSearchOpen(open, restoreFocus = false) {
+  const panel = document.getElementById("devicesSearchPanel");
+  const button = document.getElementById("devicesSearchButton");
+  if (!panel || !button) return;
+  panel.hidden = !open;
+  button.setAttribute("aria-expanded", String(open));
+  button.classList.toggle("is-active", open || Boolean(appState.monitorSearchQuery.trim()));
+  if (open) document.getElementById("devicesSearchInput")?.focus({ preventScroll: true });
+  else if (restoreFocus) button.focus({ preventScroll: true });
+}
+
+function setMonitorSearchQuery(query) {
+  appState.monitorSearchQuery = query;
+  appState.selectedDeviceIndex = 0;
+  renderPresentationDevices();
+}
+
+function updateMonitorSearchControls(count) {
+  const input = document.getElementById("devicesSearchInput");
+  if (input && input.value !== appState.monitorSearchQuery) input.value = appState.monitorSearchQuery;
+  const clear = document.getElementById("devicesSearchClear");
+  if (clear) clear.hidden = !appState.monitorSearchQuery;
+  const status = document.getElementById("devicesSearchCount");
+  const text = `${count} / ${getDevices().length} devices`;
+  if (status && status.textContent !== text) status.textContent = text;
+  const button = document.getElementById("devicesSearchButton");
+  button?.classList.toggle("is-active", button.getAttribute("aria-expanded") === "true" || Boolean(appState.monitorSearchQuery.trim()));
 }
 
 function getManagedDevices() {
@@ -1216,6 +1258,68 @@ function renderPresentationDeviceInterfaces(device) {
     .join("");
 }
 
+function preserveMonitorForm(form) {
+  if (form.contains(document.activeElement) || form.querySelector("button[type='submit']")?.disabled) return true;
+  return Array.from(form.querySelectorAll("input, textarea, select")).some((input) => {
+    if (input.tagName === "SELECT") {
+      const original = Array.from(input.options).find((option) => option.defaultSelected) || input.options[0];
+      return input.value !== original?.value;
+    }
+    return input.value !== input.defaultValue;
+  });
+}
+
+function patchMonitorCard(card, incoming) {
+  if (!incoming.dataset.deviceCardId) {
+    if (card.innerHTML !== incoming.innerHTML) card.innerHTML = incoming.innerHTML;
+    return;
+  }
+  const scroll = card.querySelector(".device-card-scroll");
+  const scrollTop = scroll?.scrollTop || 0;
+  const scrollLeft = scroll?.scrollLeft || 0;
+  for (const selector of [".device-card-head", ".device-facts", ".device-interface-list", ".device-card-foot"]) {
+    const current = card.querySelector(selector);
+    const next = incoming.querySelector(selector);
+    if (current && next && current.innerHTML !== next.innerHTML) current.innerHTML = next.innerHTML;
+  }
+  const form = card.querySelector("[data-mac-label-form]");
+  const nextForm = incoming.querySelector("[data-mac-label-form]");
+  if (form && !preserveMonitorForm(form)) {
+    // Event binding metadata is not part of the server-rendered label content.
+    if (!nextForm) form.remove();
+    else if (form.innerHTML !== nextForm.innerHTML || form.dataset.labelTarget !== nextForm.dataset.labelTarget || form.dataset.mac !== nextForm.dataset.mac) form.replaceWith(nextForm);
+  } else if (!form && nextForm && scroll) {
+    scroll.insertBefore(nextForm, scroll.querySelector(".device-interface-list"));
+  }
+  card.dataset.deviceIndex = incoming.dataset.deviceIndex;
+  if (scroll) {
+    scroll.scrollTop = scrollTop;
+    scroll.scrollLeft = scrollLeft;
+  }
+}
+
+function reconcileMonitorCards(track, incomingCards) {
+  const active = document.activeElement;
+  const focus = track.contains(active) ? active : null;
+  const selection = focus && typeof focus.selectionStart === "number" ? [focus.selectionStart, focus.selectionEnd, focus.selectionDirection] : null;
+  const existing = new Map(Array.from(track.children).map((card) => [card.dataset.deviceCardId || "", card]));
+  incomingCards.forEach((incoming, index) => {
+    const key = incoming.dataset.deviceCardId || "";
+    const card = existing.get(key);
+    if (card) {
+      patchMonitorCard(card, incoming);
+      existing.delete(key);
+    }
+    const next = card || incoming;
+    if (track.children[index] !== next) track.insertBefore(next, track.children[index] || null);
+  });
+  existing.forEach((card) => card.remove());
+  if (focus?.isConnected && document.activeElement !== focus) {
+    focus.focus({ preventScroll: true });
+    if (selection) focus.setSelectionRange(...selection);
+  }
+}
+
 function renderPresentationDevices() {
   const section = document.getElementById("presentationDevices");
   const track = document.getElementById("devicesTrack");
@@ -1224,26 +1328,30 @@ function renderPresentationDevices() {
   section.classList.toggle("is-grid-view", appState.monitorViewMode === "grid");
   updateMonitorViewControls();
 
-  const devices = getDevices();
+  const devices = getMonitorDevices();
+  updateMonitorSearchControls(devices.length);
   const selectedFromId = devices.findIndex((device) => device.id === appState.selectedDeviceId);
   if (selectedFromId >= 0) {
     appState.selectedDeviceIndex = selectedFromId;
   }
   appState.selectedDeviceIndex = clamp(appState.selectedDeviceIndex, 0, Math.max(0, devices.length - 1));
+  if (devices.length) appState.selectedDeviceId = devices[appState.selectedDeviceIndex].id;
+  const template = document.createElement("template");
 
   if (devices.length === 0) {
-    track.innerHTML = `
+    template.innerHTML = `
       <article class="device-card devices-placeholder-card is-active" data-device-card data-device-index="0">
-        <strong>No devices yet</strong>
-        <span>Add a live SNMP seed or SMC host to populate the monitor.</span>
+        <strong>${getDevices().length ? "No matching devices" : "No devices yet"}</strong>
+        <span>${getDevices().length ? escapeHtml(appState.monitorSearchQuery.trim()) : "Add a live SNMP seed or SMC host to populate the monitor."}</span>
       </article>
     `;
+    reconcileMonitorCards(track, Array.from(template.content.children));
     bindDeviceCarousel();
     updateDeviceCarousel();
     return;
   }
 
-  track.innerHTML = devices
+  template.innerHTML = devices
     .map((device, index) => {
       const summary = getDeviceSummary(device);
       const interfaces = device.interfaces || [];
@@ -1275,7 +1383,7 @@ function renderPresentationDevices() {
       const connectionFacts = (appState.snapshot.links || [])
         .filter((link) => link.to === device.id && link.from !== device.id)
         .map((link) => {
-          const source = devices.find((item) => item.id === link.from);
+          const source = getDeviceById(link.from);
           const lastSeen = link.last_seen ? new Date(link.last_seen).toLocaleString() : "unknown";
           return `<div class="device-fact"><span>Connection</span><strong>${escapeHtml(source?.name || link.from)} / ${escapeHtml(link.local_port || "unknown port")}<br>${escapeHtml(link.evidence || "unknown evidence")}</strong></div>
             <div class="device-fact"><span>Last confirmed</span><strong>${escapeHtml(lastSeen)}<br>${link.needs_confirmation ? "Awaiting reconfirmation" : "Observed"}</strong></div>`;
@@ -1318,9 +1426,11 @@ function renderPresentationDevices() {
     })
     .join("");
 
+  reconcileMonitorCards(track, Array.from(template.content.children));
   bindDeviceCarousel();
   bindMacLabelForms(track);
-  updateDeviceCarousel();
+  const drag = appState.deviceCarouselDrag;
+  updateDeviceCarousel(drag?.moved ? drag.currentX - drag.startX : 0);
 }
 
 function updateMonitorViewControls() {
@@ -1343,7 +1453,7 @@ function setMonitorViewMode(mode) {
 }
 
 function setSelectedDeviceIndex(index) {
-  const devices = getDevices();
+  const devices = getMonitorDevices();
   if (devices.length === 0) {
     appState.selectedDeviceIndex = 0;
     return;
@@ -1355,8 +1465,9 @@ function setSelectedDeviceIndex(index) {
 
 function openMonitorForDevice(deviceId, behavior = "smooth") {
   if (!getDeviceById(deviceId)) return;
+  appState.monitorSearchQuery = "";
   appState.selectedDeviceId = deviceId;
-  const index = getDevices().findIndex((device) => device.id === deviceId);
+  const index = getMonitorDevices().findIndex((device) => device.id === deviceId);
   if (index >= 0) appState.selectedDeviceIndex = index;
   renderPresentationDevices();
   updateDeviceCarousel();
@@ -1380,7 +1491,7 @@ async function openDeviceHistory(deviceId, behavior = "smooth") {
   if (!getDeviceById(deviceId)) return;
   appState.selectedDeviceId = deviceId;
   appState.historyDeviceId = deviceId;
-  const index = getDevices().findIndex((device) => device.id === deviceId);
+  const index = getMonitorDevices().findIndex((device) => device.id === deviceId);
   if (index >= 0) appState.selectedDeviceIndex = index;
   enterPresentationMode("devices", behavior);
   try {
@@ -1586,7 +1697,7 @@ function bindDeviceCarousel() {
     if (!card || !track.contains(card)) return;
     const index = Number(card.dataset.deviceIndex || 0);
     setSelectedDeviceIndex(index);
-    const deviceId = card.dataset.deviceCardId || getDevices()[index]?.id;
+    const deviceId = card.dataset.deviceCardId || getMonitorDevices()[index]?.id;
     if (deviceId) openDeviceHistory(deviceId);
   });
 }
@@ -1629,6 +1740,10 @@ function bindMacLabelForms(scope = document) {
       try {
         const result = await apiPostJson(isDeviceLabel ? "/api/device-labels" : "/api/mac-labels", payload);
         appState.snapshot = result.snapshot;
+        for (const name of ["name", "description"]) {
+          if (form.elements[name]) form.elements[name].defaultValue = payload[name];
+        }
+        if (status) status.textContent = isDeviceLabel ? "Device label saved" : "MAC label saved";
         renderAll();
       } catch (error) {
         if (status) status.textContent = error.message;
@@ -3567,6 +3682,25 @@ function bindEvents() {
   document.getElementById("deviceNextButton")?.addEventListener("click", () => setSelectedDeviceIndex(appState.selectedDeviceIndex + 1));
   document.querySelectorAll("[data-monitor-view]").forEach((button) => {
     button.addEventListener("click", () => setMonitorViewMode(button.dataset.monitorView));
+  });
+  const searchPanel = document.getElementById("devicesSearchPanel");
+  const searchButton = document.getElementById("devicesSearchButton");
+  const searchInput = document.getElementById("devicesSearchInput");
+  searchButton?.addEventListener("click", () => setMonitorSearchOpen(searchPanel?.hidden !== false));
+  searchPanel?.addEventListener("submit", (event) => event.preventDefault());
+  searchInput?.addEventListener("input", () => setMonitorSearchQuery(searchInput.value));
+  document.getElementById("devicesSearchClear")?.addEventListener("click", () => {
+    setMonitorSearchQuery("");
+    searchInput?.focus({ preventScroll: true });
+  });
+  searchPanel?.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    event.preventDefault();
+    event.stopPropagation();
+    setMonitorSearchOpen(false, true);
+  });
+  document.addEventListener("pointerdown", (event) => {
+    if (searchPanel?.hidden === false && !event.target.closest(".devices-monitor-tools")) setMonitorSearchOpen(false);
   });
   document.getElementById("historyBackButton")?.addEventListener("click", () => setHistoryOverlayOpen(false));
   document.getElementById("presentationSetupButton")?.addEventListener("click", () => setLiveSetupOpen(true));
