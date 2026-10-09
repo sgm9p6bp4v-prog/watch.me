@@ -1,0 +1,35 @@
+# Versions already present and tested on the local Python 3.12 environment.
+# Use only during an explicitly approved installation, not at application startup.
+alembic==1.18.5
+annotated-doc==0.0.4
+annotated-types==0.7.0
+anyio==4.13.0
+cffi==2.0.0
+click==8.4.1
+cryptography==46.0.7
+fastapi==0.124.2
+h11==0.16.0
+httptools==0.8.0
+idna==3.18
+iniconfig==2.3.0
+Mako==1.3.12
+MarkupSafe==3.0.3
+packaging==26.2
+pluggy==1.6.0
+pyasn1==0.6.3
+pycparser==3.0
+pydantic==2.13.4
+pydantic_core==2.46.4
+Pygments==2.20.0
+pysnmp==7.1.22
+pytest==8.4.2
+python-dotenv==1.2.2
+PyYAML==6.0.3
+SQLAlchemy==2.0.51
+starlette==0.50.0
+typing-inspection==0.4.2
+typing_extensions==4.15.0
+uvicorn==0.38.0
+uvloop==0.22.1; sys_platform != "win32"
+watchfiles==1.2.0
+websockets==16.0

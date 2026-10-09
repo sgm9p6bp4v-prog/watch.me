@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from alembic import op
 
-from watch_me.storage import metadata
+from watch_me.schema_v1 import metadata
 
 
 revision = "0001_initial_schema"

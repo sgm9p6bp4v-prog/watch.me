@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing
 import io
 import json
 from pathlib import Path
@@ -119,6 +120,21 @@ def test_existing_legacy_key_decrypts_after_database_rename(tmp_path):
     assert not (tmp_path / "watch.me_master.key").exists()
 
 
+def _sqlite_database(path: Path, payload: str) -> bytes:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path)) as connection:
+        connection.execute("CREATE TABLE backup_fixture (payload TEXT NOT NULL)")
+        connection.execute("INSERT INTO backup_fixture VALUES (?)", (payload,))
+        connection.commit()
+    return path.read_bytes()
+
+
+def _sqlite_payload(path: Path) -> str:
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as connection:
+        assert connection.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        return connection.execute("SELECT payload FROM backup_fixture").fetchone()[0]
+
+
 def _archive(tmp_path, files, backup_format="netwatch-light-backup"):
     archive_path = tmp_path / "fixture.tar.gz"
     metadata = json.dumps({"format": backup_format, "format_version": 1}).encode()
@@ -137,7 +153,7 @@ def test_backup_uses_canonical_archive_names_and_roundtrips_key(tmp_path, monkey
     data.mkdir(parents=True)
     database = data / ("netwatch.db" if legacy else "watch.me.db")
     key = data / ("netwatch_master.key" if legacy else "watch.me_master.key")
-    database.write_bytes(b"database fixture")
+    _sqlite_database(database, "database fixture")
     key.write_text("existing-secret", encoding="utf-8")
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{database}")
     archive = create_backup(root)
@@ -155,7 +171,7 @@ def test_backup_uses_canonical_archive_names_and_roundtrips_key(tmp_path, monkey
         restored_root / "data" / "watch.me.db",
         restored_root / "data" / "watch.me_master.key",
     }
-    assert (restored_root / "data" / "watch.me.db").read_bytes() == database.read_bytes()
+    assert _sqlite_payload(restored_root / "data" / "watch.me.db") == _sqlite_payload(database) == "database fixture"
     assert CredentialCipher(f"sqlite:///{restored_root / 'data' / 'watch.me.db'}").info.key_id == (
         CredentialCipher(f"sqlite:///{database}").info.key_id
     )
@@ -167,9 +183,10 @@ def test_legacy_backup_migrates_database_and_preserves_credential_decryption(tmp
     (source / "netwatch_master.key").write_text("legacy-secret", encoding="utf-8")
     database = source / "netwatch.db"
     encrypted = CredentialCipher(f"sqlite:///{database}").encrypt_record({"community": "private"})
-    with sqlite3.connect(database) as connection:
+    with closing(sqlite3.connect(database)) as connection:
         connection.execute("CREATE TABLE seed_credentials (payload TEXT)")
         connection.execute("INSERT INTO seed_credentials VALUES (?)", (json.dumps(encrypted),))
+        connection.commit()
     archive = _archive(tmp_path, {
         "data/netwatch.db": database.read_bytes(),
         "data/netwatch_master.key": (source / "netwatch_master.key").read_bytes(),
@@ -181,7 +198,7 @@ def test_legacy_backup_migrates_database_and_preserves_credential_decryption(tmp
     assert set(restored) == {
         canonical_database, root / "data" / "watch.me_master.key", root / "config" / "metrics.yaml",
     }
-    with sqlite3.connect(canonical_database) as connection:
+    with closing(sqlite3.connect(canonical_database)) as connection:
         payload = json.loads(connection.execute("SELECT payload FROM seed_credentials").fetchone()[0])
     assert CredentialCipher(f"sqlite:///{canonical_database}").decrypt_record(payload) == {"community": "private"}
     assert not (root / "data" / "netwatch.db").exists()
@@ -192,7 +209,7 @@ def test_legacy_backup_migrates_database_and_preserves_credential_decryption(tmp
 @pytest.mark.parametrize("conflict", ["data/watch.me_master.key", "config/metrics.yaml"])
 def test_restore_preflights_all_conflicts_before_writing(tmp_path, backup_format, conflict):
     archive = _archive(tmp_path, {
-        "data/netwatch.db": b"incoming database",
+        "data/netwatch.db": _sqlite_database(tmp_path / "incoming.db", "incoming database"),
         "data/netwatch_master.key": b"incoming key",
         "config/metrics.yaml": b"incoming config",
     }, backup_format)
@@ -210,7 +227,12 @@ def test_restore_preflights_all_conflicts_before_writing(tmp_path, backup_format
 @pytest.mark.parametrize("force", [True, False])
 def test_restore_rejects_colliding_legacy_and_canonical_members(tmp_path, name, force):
     legacy_name = "netwatch.db" if name == "watch.me.db" else "netwatch_master.key"
-    archive = _archive(tmp_path, {f"data/{name}": b"canonical", f"data/{legacy_name}": b"legacy"})
+    if name.endswith(".db"):
+        canonical = _sqlite_database(tmp_path / "canonical.db", "canonical")
+        legacy = _sqlite_database(tmp_path / "legacy.db", "legacy")
+    else:
+        canonical, legacy = b"canonical", b"legacy"
+    archive = _archive(tmp_path, {f"data/{name}": canonical, f"data/{legacy_name}": legacy})
     root = tmp_path / "restored"
     with pytest.raises(ValueError, match="[Cc]onflict|[Dd]uplicate"):
         restore_backup(root, archive, force=force)
@@ -218,22 +240,29 @@ def test_restore_rejects_colliding_legacy_and_canonical_members(tmp_path, name, 
 
 
 def test_forced_legacy_restore_preserves_existing_canonical_files(tmp_path):
-    files = {"data/netwatch.db": b"incoming database", "data/netwatch_master.key": b"incoming key"}
+    files = {
+        "data/netwatch.db": _sqlite_database(tmp_path / "incoming.db", "incoming database"),
+        "data/netwatch_master.key": b"incoming key",
+    }
     archive = _archive(tmp_path, files)
     root = tmp_path / "restored"
     (root / "data").mkdir(parents=True)
     database = root / "data" / "watch.me.db"
     key = root / "data" / "watch.me_master.key"
-    database.write_bytes(b"existing database")
+    existing_database = _sqlite_database(database, "existing database")
     key.write_bytes(b"existing key")
     restore_backup(root, archive, force=True)
-    assert database.read_bytes() == files["data/netwatch.db"]
+    assert _sqlite_payload(database) == "incoming database"
     assert key.read_bytes() == files["data/netwatch_master.key"]
-    assert next(database.parent.glob("watch.me.db.pre-restore-*")).read_bytes() == b"existing database"
+    database_copy = next(database.parent.glob("watch.me.db.pre-restore-*"))
+    assert database_copy.read_bytes() == existing_database
+    assert _sqlite_payload(database_copy) == "existing database"
     assert next(key.parent.glob("watch.me_master.key.pre-restore-*")).read_bytes() == b"existing key"
 
 
 def test_restore_rejects_unknown_format(tmp_path):
-    archive = _archive(tmp_path, {"data/watch.me.db": b"database"}, "unrecognized")
+    archive = _archive(tmp_path, {
+        "data/watch.me.db": _sqlite_database(tmp_path / "source.db", "database"),
+    }, "unrecognized")
     with pytest.raises(ValueError, match="unsupported format"):
         restore_backup(tmp_path / "restored", archive)

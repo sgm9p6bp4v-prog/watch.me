@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -22,8 +23,8 @@ from .security import security_settings
 from .storage import DatabaseStore
 
 SNAPSHOT_VERSION = 2
-EVENT_CAP = 20
-POLL_RUN_CAP = 100
+EVENT_CAP = 1000
+POLL_RUN_CAP = 3000
 AUTO_POLL_INTERVAL_SECONDS = 30
 INTERFACE_HISTORY_SECONDS = 60 * 60
 INTERFACE_HISTORY_CAP = 720
@@ -50,7 +51,8 @@ def _nullable_float(value: Any) -> float | None:
     if value is None:
         return None
     try:
-        return float(value)
+        parsed = float(value)
+        return parsed if math.isfinite(parsed) else None
     except (TypeError, ValueError):
         return None
 
@@ -65,6 +67,7 @@ class WatchMeState:
         load_history: bool = True,
     ) -> None:
         self.persistence_path = persistence_path
+        self._cache_full_history = load_history
         self.store = DatabaseStore(database_url) if database_url else None
         self.storage_backend = "database" if self.store else "json"
         self.mode = "mock"
@@ -76,6 +79,8 @@ class WatchMeState:
         self.poll_runs: list[dict[str, Any]] = []
         self._persist_defer_depth = 0
         self._persist_pending = False
+        self._persisted_payload: dict[str, Any] | None = None
+        self.inventory_generation = 0
         self.devices: list[dict[str, Any]] = [
             {
                 "id": "core-01",
@@ -364,8 +369,8 @@ class WatchMeState:
                 "external_poller_status": "unknown",
             },
             "thresholds": {
-                "interface_error_counter": 1,
-                "interface_discard_counter": 1,
+                "interface_error_rate": 1,
+                "interface_discard_rate": 1,
             },
             "metrics": metric_catalog_summary(self.metric_catalog_details),
             "security": security_settings(self.store.credential_cipher if self.store else None),
@@ -375,12 +380,19 @@ class WatchMeState:
         self.smc_sources: list[dict[str, Any]] = []
         self.mac_labels: dict[str, dict[str, Any]] = {}
         self.device_labels: dict[str, dict[str, Any]] = {}
+        self._demo_device_ids = {str(device["id"]) for device in self.devices}
+        if self.store or self.persistence_path:
+            self.mode = "live"
+            self.devices, self.links, self.alerts, self.events = [], [], [], []
         self._load(include_history=load_history)
+        if self._persisted_payload is None:
+            self._persisted_payload = deepcopy(self._payload())
 
     def _payload(self) -> dict[str, Any]:
         return {
             "version": SNAPSHOT_VERSION,
             "mode": self.mode,
+            "inventory_generation": self.inventory_generation,
             "live_failures": self.live_failures,
             "devices": self.devices,
             "links": self.links,
@@ -410,15 +422,16 @@ class WatchMeState:
                 return
             try:
                 loaded = json.loads(self.persistence_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                return
+            except (OSError, json.JSONDecodeError) as exc:
+                raise ValueError("Persisted state is unreadable; refusing to start with an empty inventory") from exc
             if not isinstance(loaded, dict):
-                return
+                raise ValueError("Persisted state must be an object")
             data = loaded
             loaded_from = "json"
         if not isinstance(data, dict):
             return
         self.mode = data.get("mode", self.mode)
+        self.inventory_generation = int(data.get("inventory_generation", 0))
         self.live_failures = int(data.get("live_failures", self.live_failures) or 0)
         self.devices = data.get("devices", self.devices)
         self.links = data.get("links", self.links)
@@ -442,8 +455,8 @@ class WatchMeState:
             self.settings["polling"].setdefault("backend_status", "stopped")
             self.settings["polling"].setdefault("external_poller_status", "unknown")
             self.settings.setdefault("thresholds", {})
-            self.settings["thresholds"].setdefault("interface_error_counter", 1)
-            self.settings["thresholds"].setdefault("interface_discard_counter", 1)
+            self.settings["thresholds"].setdefault("interface_error_rate", 1)
+            self.settings["thresholds"].setdefault("interface_discard_rate", 1)
             self.settings["metrics"] = metric_catalog_summary(self.metric_catalog_details)
             self.settings["security"] = security_settings(self.store.credential_cipher if self.store else None)
         self.seeds = data.get("seeds", self.seeds)
@@ -472,7 +485,15 @@ class WatchMeState:
                 if (key := self._device_label_key(raw_key)) and isinstance(label, dict)
             }
             self._apply_device_labels()
-        changed = self._deduplicate_observed_topology()
+        self._persisted_payload = deepcopy(self._payload())
+        changed = False
+        for link in self.links:
+            if str(link.get("evidence") or "").lower() == "lldp both sides" and not link.get("reciprocal_ports_verified"):
+                link["evidence"] = "Unverified legacy topology evidence"
+                link.pop("evidence_sources", None)
+                self._mark_link_for_confirmation(link, "Legacy reciprocity must be verified against current LLDP ports")
+                changed = True
+        changed = self._deduplicate_observed_topology() or changed
         changed = self._annotate_topology_links() or changed
         if changed:
             self._propagate_endpoint_port_traffic()
@@ -489,7 +510,16 @@ class WatchMeState:
             self._persist_pending = True
             return
         if self.store:
-            self.store.save_payload(self._payload())
+            merged = self.store.save_payload(self._payload(), self._persisted_payload)
+            for field in ("mode", "inventory_generation", "live_failures", "devices", "links", "alerts", "events",
+                          "settings", "seeds", "seed_credentials", "smc_sources", "mac_labels", "device_labels"):
+                if field in merged:
+                    setattr(self, field, deepcopy(merged[field]))
+            self._apply_mac_labels()
+            self._apply_device_labels()
+            if not self._cache_full_history:
+                self.interface_history = {key: samples[-1:] for key, samples in self.interface_history.items() if samples}
+            self._persisted_payload = deepcopy(self._payload())
             return
         if self.persistence_path is None:
             return
@@ -500,14 +530,26 @@ class WatchMeState:
 
     @contextmanager
     def deferred_persistence(self):
+        counters_before = deepcopy(self.live_counters) if self._persist_defer_depth == 0 else None
         self._persist_defer_depth += 1
         try:
             yield
+        except BaseException:
+            if self._persist_defer_depth == 1:
+                self._persist_pending = False
+                self.live_counters = counters_before
+                self.reload()
+            raise
         finally:
             self._persist_defer_depth -= 1
             if self._persist_defer_depth == 0 and self._persist_pending:
                 self._persist_pending = False
-                self.persist()
+                try:
+                    self.persist()
+                except Exception:
+                    self.live_counters = counters_before
+                    self.reload()
+                    raise
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -536,10 +578,18 @@ class WatchMeState:
         poller_age = round(time.time() - last_seen_ts) if last_seen_ts else None
         poller_alive = self.is_external_poller_alive(max_age_seconds=max(45, poll_interval * 2))
         last_status = str(last_run.get("status") if last_run else polling.get("last_poll_run_status") or "unknown")
-        poll_health_status = "ok" if poller_alive and last_status in {"succeeded", "running", "unknown"} else "warning"
+        run_age = time.time() - float((last_run or {}).get("started_at_ts") or time.time())
+        deadline = self._poll_deadline_seconds((last_run or {}).get("source"))
+        progress_overdue = last_status == "running" and run_age > deadline
+        completed = next((run for run in self.poll_runs if run.get("status") in {"succeeded", "partial"}), None)
+        finished_ts = (_nullable_float((completed or {}).get("started_at_ts")) or 0) + float((completed or {}).get("duration_ms") or 0) / 1000
+        collection_stale = bool(self.seeds or self.smc_sources) and (not finished_ts or time.time() - finished_ts > max(120, poll_interval * 3))
+        poll_health_status = "ok" if poller_alive and last_status in {"succeeded", "running"} and not progress_overdue else "warning"
         if not poller_alive or last_status == "failed":
             poll_health_status = "down"
-        elif last_status == "partial":
+        elif progress_overdue:
+            poll_health_status = "down"
+        elif last_status == "partial" or collection_stale:
             poll_health_status = "warning"
 
         latest_data = self._latest_data_summary(poll_interval)
@@ -554,6 +604,8 @@ class WatchMeState:
                 "auto_poll": bool(polling.get("backend_auto_poll")),
                 "interval_seconds": poll_interval,
                 "last_run": last_run,
+                "progress_overdue": progress_overdue,
+                "collection_stale": collection_stale,
             },
             "topology_evidence": topology,
             "latest_data": latest_data,
@@ -567,6 +619,16 @@ class WatchMeState:
         except (TypeError, ValueError):
             return 30
 
+    def _poll_deadline_seconds(self, source: str | None = None) -> float:
+        inventory = any(kind in str(source or "").lower() for kind in ("inventory", "manual", "discovery"))
+        default = 300.0 if inventory else 180.0
+        key = "inventory_cycle_timeout_seconds" if inventory else "metrics_cycle_timeout_seconds"
+        try:
+            value = float(self.settings.get("polling", {}).get(key, default))
+            return max(1.0, min(900.0, value)) if math.isfinite(value) and value > 0 else default
+        except (TypeError, ValueError):
+            return default
+
     def _latest_data_summary(self, poll_interval: int) -> dict[str, Any]:
         now = time.time()
         latest_ts = 0.0
@@ -576,24 +638,34 @@ class WatchMeState:
         interfaces_with_traffic = 0
         stale_threshold = max(120, poll_interval * 3)
         stale_interfaces = 0
+        missing_interfaces = 0
+        database_stats = self.store.interface_sample_stats() if self.store else None
         for device in self.devices:
             for interface in device.get("interfaces", []):
                 interfaces_total += 1
                 key = self._interface_history_key(str(device.get("id") or ""), str(interface.get("id") or ""))
                 samples = self.interface_history.get(key) or []
-                if not samples:
+                stats = database_stats.get(key, {}) if database_stats is not None else {}
+                latest = stats.get("ts", 0) if database_stats is not None else max((_nullable_float(sample.get("ts")) or 0 for sample in samples), default=0)
+                if not latest:
+                    missing_interfaces += 1
                     continue
                 interfaces_with_samples += 1
-                sample_count += len(samples)
-                latest = max((_nullable_float(sample.get("ts")) or 0 for sample in samples), default=0)
+                sample_count += stats.get("count", 0) if database_stats is not None else len(samples)
                 latest_ts = max(latest_ts, latest)
                 if now - latest > stale_threshold:
                     stale_interfaces += 1
                 if interface.get("in_bps") is not None or interface.get("out_bps") is not None:
                     interfaces_with_traffic += 1
+                else:
+                    missing_interfaces += 1
         newest_age = round(now - latest_ts) if latest_ts else None
         if latest_ts <= 0:
             status = "unknown"
+        elif stale_interfaces == interfaces_with_samples:
+            status = "stale"
+        elif stale_interfaces or missing_interfaces:
+            status = "partial"
         elif newest_age is not None and newest_age <= stale_threshold:
             status = "fresh"
         else:
@@ -608,6 +680,7 @@ class WatchMeState:
             "interfaces_with_samples": interfaces_with_samples,
             "interfaces_with_traffic": interfaces_with_traffic,
             "stale_interfaces": stale_interfaces,
+            "missing_interfaces": missing_interfaces,
         }
 
     def _topology_evidence_summary(self) -> dict[str, Any]:
@@ -678,12 +751,15 @@ class WatchMeState:
                     "detail": f"{last_run.get('successes', 0)} ok / {last_run.get('failures', 0)} failed",
                 }
             )
-        if latest_data.get("status") == "stale":
+        if last_run and last_run.get("status") == "running" and time.time() - float(last_run.get("started_at_ts") or time.time()) > self._poll_deadline_seconds(last_run.get("source")):
+            problems.append({"severity": "critical", "title": "Poll collection stalled",
+                             "detail": "The worker is alive but has exceeded its collection deadline."})
+        if latest_data.get("status") in {"stale", "partial", "unknown"}:
             problems.append(
                 {
                     "severity": "warning",
                     "title": "Stale interface data",
-                    "detail": f"{latest_data.get('stale_interfaces', 0)} interface(s) exceed freshness threshold.",
+                    "detail": f"{latest_data.get('stale_interfaces', 0)} stale / {latest_data.get('missing_interfaces', 0)} without current traffic measurements.",
                 }
             )
         if topology.get("low_confidence_links"):
@@ -701,22 +777,14 @@ class WatchMeState:
         if device is None:
             return None
         cutoff = time.time() - INTERFACE_HISTORY_SECONDS
+        stored_history = self.store.load_interface_history(device_id=device_id) if self.store else {}
         interfaces = []
         for interface in device.get("interfaces", []):
             history_key = self._interface_history_key(device["id"], interface["id"])
-            samples = [
-                sample
-                for sample in self.interface_history.get(history_key, [])
-                if float(sample.get("ts", 0) or 0) >= cutoff
-            ]
-            if not samples:
-                samples = [
-                    {
-                        "ts": time.time(),
-                        "in_bps": interface.get("in_bps"),
-                        "out_bps": interface.get("out_bps"),
-                    }
-                ]
+            samples_by_ts = {sample["ts"]: sample for sample in stored_history.get(history_key, [])}
+            samples_by_ts.update({sample["ts"]: sample for sample in self.interface_history.get(history_key, [])
+                                  if float(sample.get("ts", 0) or 0) >= cutoff})
+            samples = [samples_by_ts[stamp] for stamp in sorted(samples_by_ts)]
             interfaces.append(
                 {
                     "id": interface.get("id"),
@@ -725,6 +793,10 @@ class WatchMeState:
                     "if_high_speed": interface.get("if_high_speed"),
                     "admin_status": interface.get("admin_status"),
                     "oper_status": interface.get("oper_status"),
+                    "traffic_source": interface.get("traffic_source") or interface.get("measurement_source") or "unknown",
+                    "traffic_note": interface.get("traffic_note") or "",
+                    "shared_port": bool(interface.get("shared_port")),
+                    "quality": interface.get("measurement_quality") or "unknown",
                     "samples": deepcopy(samples),
                 }
             )
@@ -741,7 +813,7 @@ class WatchMeState:
         }
 
     def add_event(self, text: str) -> dict[str, Any]:
-        event = {"id": str(uuid4()), "time": now_clock(), "text": text}
+        event = {"id": str(uuid4()), "time": now_clock(), "ts": now_iso(), "text": text}
         self.events.insert(0, event)
         self.events = self.events[:EVENT_CAP]
         self.persist()
@@ -787,16 +859,21 @@ class WatchMeState:
             return None
         if action == "ack" and alert["state"] == "active":
             alert["state"] = "acknowledged"
+            alert["acknowledged_at"] = now_iso()
+            self._alert_transition(alert, "acknowledged")
             event = self.add_event(f"Alert acknowledged: {alert['title']}")
             return {"alert": deepcopy(alert), "event": event, "snapshot": self.snapshot()}
         if action == "resolve" and alert["state"] != "resolved":
             alert["state"] = "resolved"
+            alert["resolved_at"] = now_iso()
+            self._alert_transition(alert, "resolved", "manual")
             event = self.add_event(f"Alert resolved: {alert['title']}")
             return {"alert": deepcopy(alert), "event": event, "snapshot": self.snapshot()}
         event = self.add_event(f"Alert unchanged: {alert['title']}")
         return {"alert": deepcopy(alert), "event": event, "snapshot": self.snapshot()}
 
     def clear_live_inventory(self) -> dict[str, Any]:
+        self.inventory_generation += 1
         self.mode = "live"
         self.live_failures = 0
         self.live_counters = {}
@@ -837,7 +914,7 @@ class WatchMeState:
         device = self._device(key)
         if device is None:
             raise ValueError("Device not found")
-        if device.get("device_type") == "switch":
+        if device.get("device_type") == "switch" or device.get("seed_key"):
             raise ValueError("SNMP-managed switches keep their SNMP name")
         label_name = str(name or "").strip()
         label_description = str(description or "").strip()
@@ -1054,10 +1131,15 @@ class WatchMeState:
         record_event: bool = True,
         record_history: bool = True,
     ) -> dict[str, Any]:
-        self.mode = "live"
+        self._leave_demo_mode()
         device = deepcopy(discovery["device"])
         device["smc_source_key"] = source_key
         device["last_seen"] = now_iso()
+        observed_at = discovery.get("sampled_at") or device.get("sampled_at") or time.time()
+        for interface in device.get("interfaces", []):
+            interface["sampled_at"] = interface.get("sampled_at") or observed_at
+            interface["measurement_source"] = "smc"
+            interface["measurement_quality"] = "missing" if interface.get("in_bps") is None and interface.get("out_bps") is None else "unverified"
         self._apply_device_label_to_device(device)
         self._apply_mac_label_to_device(device)
         devices_by_id = {item["id"]: deepcopy(item) for item in self.devices}
@@ -1093,6 +1175,8 @@ class WatchMeState:
                 continue
             device["status"] = "down" if failures >= 3 else "unknown"
             device["smc_last_error"] = reason
+            for interface in device.get("interfaces", []):
+                interface.update(in_bps=None, out_bps=None, measurement_quality="missing", sampled_at=time.time())
         self._sync_alerts_from_devices()
         event = self.add_event(f"SMC poll failed ({failures}/3) for {source_key}: {reason}")
         return {"event": event, "snapshot": self.snapshot()}
@@ -1126,7 +1210,30 @@ class WatchMeState:
         seed_key: str | None = None,
         record_history: bool = True,
     ) -> dict[str, Any]:
-        self.mode = "live"
+        self._leave_demo_mode()
+        discovery = deepcopy(discovery)
+        old_seed = next((item for item in self.devices if seed_key and item.get("seed_key") == seed_key
+                         and self._is_infrastructure_device(item) and item.get("status") != "pending"), None)
+        if old_seed and old_seed["id"] != discovery["device"]["id"]:
+            new_id = discovery["device"]["id"]
+            mapping = {new_id: old_seed["id"]}
+            old_interfaces = {str(item.get("if_index")): item["id"] for item in old_seed.get("interfaces", [])}
+            for interface in discovery["device"].get("interfaces", []):
+                mapping[interface["id"]] = old_interfaces.get(str(interface.get("if_index")), interface["id"].replace(new_id, old_seed["id"], 1))
+                interface["id"] = mapping[interface["id"]]
+            discovery["device"]["id"] = old_seed["id"]
+            for candidate in discovery.get("candidates", []):
+                candidate_id = candidate["id"]
+                candidate["id"] = candidate_id.replace(new_id, old_seed["id"], 1)
+                mapping[candidate_id] = candidate["id"]
+                for interface in candidate.get("interfaces", []):
+                    interface_id = interface["id"]
+                    interface["id"] = interface_id.replace(new_id, old_seed["id"], 1)
+                    mapping[interface_id] = interface["id"]
+            for link in discovery["links"]:
+                for field in ("from", "to", "from_interface", "to_interface"):
+                    if link.get(field) in mapping:
+                        link[field] = mapping[link[field]]
         device = deepcopy(discovery["device"])
         collection = deepcopy(discovery.get("topology_collection", {"complete": True}))
         topology_complete = collection.get("complete") is True
@@ -1138,6 +1245,15 @@ class WatchMeState:
                     seed["topology_collection"] = collection
         device["topology_collection"] = collection
         device["last_seen"] = now_iso()
+        device["sys_uptime"] = discovery.get("system", {}).get("sys_uptime")
+        device["sampled_at"] = discovery.get("sampled_at")
+        device["sampled_monotonic"] = discovery.get("sampled_monotonic")
+        device["metrics_collection"] = deepcopy(discovery.get("metrics_collection", {}))
+        if discovery.get("counts", {}).get("metric_interfaces") == 0:
+            device["status"] = "unknown"
+            for seed in self.seeds:
+                if seed.get("key") == seed_key:
+                    seed["status"] = "unknown"
         self._calculate_live_rates(device)
         self._apply_device_label_to_device(device)
         self._apply_mac_label_to_device(device)
@@ -1233,7 +1349,15 @@ class WatchMeState:
             f"{counts.get('described_endpoints', 0)} described endpoints"
             + ("; topology incomplete, previous observations retained" if not topology_complete else "")
         )
-        return {"event": event, "snapshot": self.snapshot()}
+        return {"event": event, "snapshot": self.snapshot(), "metrics_complete": discovery.get("metrics_collection", {}).get("complete", True)}
+
+    def _leave_demo_mode(self) -> None:
+        if self.mode == "mock":
+            self.devices = [device for device in self.devices if device.get("id") not in self._demo_device_ids]
+            self.links = [link for link in self.links if link.get("from") not in self._demo_device_ids and link.get("to") not in self._demo_device_ids]
+            self.alerts = [alert for alert in self.alerts if alert.get("device_id") not in self._demo_device_ids]
+            self.interface_history = {key: value for key, value in self.interface_history.items() if key.split("::")[0] not in self._demo_device_ids}
+        self.mode = "live"
 
     def import_live_metrics(self, metrics: dict[str, Any], seed_key: str) -> dict[str, Any]:
         device = next(
@@ -1245,6 +1369,8 @@ class WatchMeState:
         )
         if device is None:
             raise ValueError(f"seed {seed_key} has no imported device inventory")
+        if not metrics.get("interfaces"):
+            raise ValueError("SNMP returned no usable interface measurements")
 
         interfaces_by_index = {
             str(interface.get("if_index")): interface
@@ -1252,6 +1378,7 @@ class WatchMeState:
             if interface.get("if_index") is not None
         }
         updated = 0
+        updated_indexes = set()
         metric_fields = (
             "admin_status",
             "oper_status",
@@ -1261,18 +1388,46 @@ class WatchMeState:
             "out_errors",
             "in_discards",
             "out_discards",
+            "counter_bits", "in_counter_bits", "out_counter_bits", "counter_discontinuity_time",
+            "sampled_at", "sampled_monotonic", "in_sampled_at", "out_sampled_at", "in_sampled_monotonic", "out_sampled_monotonic",
+            "measurement_quality",
         )
         for fresh in metrics.get("interfaces", []):
             interface = interfaces_by_index.get(str(fresh.get("if_index")))
-            if interface is None:
+            valid = fresh.get("metrics_valid")
+            if valid is None:
+                valid = any(fresh.get(field) is not None for field in ("in_octets", "out_octets", "in_errors", "out_errors", "in_discards", "out_discards")) or fresh.get("oper_status") in {"up", "down", "testing", "dormant", "lowerLayerDown", "notPresent"}
+            if interface is None or not valid:
                 continue
             for field in metric_fields:
-                if field in fresh:
-                    interface[field] = fresh[field]
+                interface[field] = fresh.get(field)
+            interface["oper_status"] = fresh.get("oper_status") or "unknown"
+            interface["admin_status"] = fresh.get("admin_status") or "unknown"
             updated += 1
+            updated_indexes.add(str(fresh.get("if_index")))
+            interface["sampled_at"] = fresh.get("sampled_at") or metrics.get("sampled_at") or time.time()
+            interface["sampled_monotonic"] = fresh.get("sampled_monotonic") or metrics.get("sampled_monotonic") or time.monotonic()
+            interface["measurement_source"] = "snmp"
+
+        if not updated:
+            raise ValueError("SNMP measurements do not match any known interface")
+        for index, interface in interfaces_by_index.items():
+            if index not in updated_indexes:
+                for field in metric_fields:
+                    interface[field] = None
+                interface.update(in_bps=None, out_bps=None, oper_status="unknown", measurement_quality="missing", sampled_at=metrics.get("sampled_at") or time.time())
 
         device["status"] = "up"
         device["last_seen"] = now_iso()
+        device["sys_uptime"] = metrics.get("sys_uptime", metrics.get("system", {}).get("sys_uptime"))
+        device["sampled_at"] = metrics.get("sampled_at")
+        device["sampled_monotonic"] = metrics.get("sampled_monotonic")
+        complete = metrics.get("metrics_collection", {}).get("complete", True) and updated == len(interfaces_by_index)
+        collection = deepcopy(metrics.get("metrics_collection", {}))
+        collection["complete"] = complete
+        if updated != len(interfaces_by_index):
+            collection.setdefault("errors", []).append(f"{len(interfaces_by_index) - updated} known interface(s) without measurements")
+        device["metrics_collection"] = collection
         self._calculate_live_rates(device)
         for seed in self.seeds:
             if seed.get("key") != seed_key:
@@ -1281,11 +1436,12 @@ class WatchMeState:
             seed["consecutive_failures"] = 0
             seed["last_error"] = ""
             seed["last_counts"] = {**seed.get("last_counts", {}), **metrics.get("counts", {})}
+            seed["metrics_collection"] = deepcopy(collection)
 
         self._propagate_endpoint_port_traffic()
         self._sync_alerts_from_devices()
         self.persist()
-        return {"event": None, "snapshot": self.snapshot(), "updated_interfaces": updated}
+        return {"event": None, "snapshot": self.snapshot(), "updated_interfaces": updated, "metrics_complete": complete, "metrics_valid": True}
 
     def record_interface_history(self) -> None:
         self._record_interface_history(self.devices)
@@ -1307,8 +1463,11 @@ class WatchMeState:
                 for interface in device.get("interfaces", []):
                     if interface.get("admin_status") == "up":
                         interface["oper_status"] = "unknown"
-                        interface["in_bps"] = None
-                        interface["out_bps"] = None
+                    for field in ("in_bps", "out_bps", "in_error_rate", "out_error_rate", "in_discard_rate", "out_discard_rate"):
+                        interface[field] = None
+                    interface["measurement_quality"] = "missing"
+                    interface["sampled_at"] = time.time()
+                    self.live_counters.pop(interface["id"], None)
         for seed in self.seeds:
             if seed_key is None or seed.get("key") == seed_key:
                 seed["status"] = status
@@ -1322,23 +1481,64 @@ class WatchMeState:
         return {"event": event, "snapshot": self.snapshot()}
 
     def _calculate_live_rates(self, device: dict[str, Any]) -> None:
-        now = time.monotonic()
+        now = device.get("sampled_monotonic") or time.monotonic()
         for interface in device.get("interfaces", []):
             key = interface["id"]
             previous = self.live_counters.get(key)
-            in_octets = interface.get("in_octets")
-            out_octets = interface.get("out_octets")
-            if previous and isinstance(in_octets, int) and isinstance(out_octets, int):
-                elapsed = max(0.001, now - float(previous["time"]))
-                previous_in = int(previous.get("in_octets", 0))
-                previous_out = int(previous.get("out_octets", 0))
-                interface["in_bps"] = round(((in_octets - previous_in) * 8) / elapsed) if in_octets >= previous_in else None
-                interface["out_bps"] = round(((out_octets - previous_out) * 8) / elapsed) if out_octets >= previous_out else None
-            self.live_counters[key] = {
-                "time": now,
-                "in_octets": int(in_octets or 0),
-                "out_octets": int(out_octets or 0),
-            }
+            sampled = interface.get("sampled_monotonic") or now
+            uptime = device.get("sys_uptime")
+            discontinuity = interface.get("counter_discontinuity_time")
+            reset = bool(previous and ((uptime is not None and previous.get("sys_uptime") is not None and uptime < previous["sys_uptime"])
+                                      or (discontinuity is not None and previous.get("discontinuity") is not None and discontinuity != previous["discontinuity"])))
+            quality = "discontinuity" if reset else "warming-up" if not previous else "ok"
+            capacity = float(interface.get("if_high_speed") or 0) * 1_000_000
+            current = {"time": sampled, "sys_uptime": uptime, "discontinuity": discontinuity}
+            for direction in ("in", "out"):
+                field = f"{direction}_octets"
+                value = interface.get(field)
+                bits = interface.get(f"{direction}_counter_bits") or interface.get("counter_bits")
+                stamp = interface.get(f"{direction}_sampled_monotonic") or sampled
+                current.update({field: value, f"{direction}_bits": bits, f"{direction}_time": stamp})
+                interface[f"{direction}_bps"] = None
+                if not isinstance(value, int) or value < 0:
+                    quality = "missing"
+                    continue
+                if not previous or reset or previous.get(f"{direction}_bits") != bits:
+                    if previous and not reset:
+                        quality = "discontinuity"
+                    continue
+                old = previous.get(field)
+                elapsed = stamp - float(previous.get(f"{direction}_time") or previous["time"])
+                if not isinstance(old, int) or elapsed <= 0:
+                    quality = "missing"
+                    continue
+                delta = value - old
+                if bits == 32:
+                    if not capacity or elapsed * capacity >= (1 << 32) * 8:
+                        quality = "ambiguous-counter"
+                        continue
+                    if delta < 0 and uptime is not None and discontinuity is not None and previous.get("sys_uptime") is not None and previous.get("discontinuity") is not None:
+                        delta += 1 << 32
+                if delta < 0:
+                    quality = "discontinuity"
+                    continue
+                rate = round(delta * 8 / elapsed)
+                if capacity and rate > capacity * 1.05:
+                    quality = "invalid-rate"
+                    continue
+                interface[f"{direction}_bps"] = rate
+            for field in ("in_errors", "out_errors", "in_discards", "out_discards"):
+                value, old = interface.get(field), (previous or {}).get(field)
+                current[field] = value
+                elapsed = sampled - float((previous or {}).get("time") or sampled)
+                interface[field.replace("errors", "error_rate").replace("discards", "discard_rate")] = ((value - old) / elapsed
+                    if not reset and isinstance(value, int) and isinstance(old, int) and value >= old and elapsed > 0 else None)
+            if quality == "ok" and any(value is None for value in (uptime, discontinuity, previous.get("sys_uptime"), previous.get("discontinuity"))):
+                quality = "unverified"
+            interface["measurement_quality"] = quality
+            interface["measurement_source"] = "snmp"
+            interface["sampled_at"] = interface.get("sampled_at") or device.get("sampled_at") or time.time()
+            self.live_counters[key] = current
 
     def _propagate_endpoint_port_traffic(self) -> None:
         devices_by_id = {device["id"]: device for device in self.devices}
@@ -1371,6 +1571,11 @@ class WatchMeState:
                 interface["if_high_speed"] = None
                 interface.pop("traffic_source", None)
                 interface.pop("traffic_note", None)
+                interface["shared_port"] = False
+                interface.pop("switch_device_id", None)
+                interface.pop("switch_interface_id", None)
+                if not device.get("smc_source_key"):
+                    interface["measurement_quality"] = "missing"
 
         for link in endpoint_links:
             endpoint = devices_by_id.get(link["to"])
@@ -1398,8 +1603,8 @@ class WatchMeState:
                 "switch_port_alias": switch_interface.get("if_alias") or "",
                 "switch_in_bps": switch_interface.get("in_bps"),
                 "switch_out_bps": switch_interface.get("out_bps"),
-                "endpoint_in_bps": switch_interface.get("out_bps"),
-                "endpoint_out_bps": switch_interface.get("in_bps"),
+                "endpoint_in_bps": switch_interface.get("out_bps") if shared_count <= 1 else None,
+                "endpoint_out_bps": switch_interface.get("in_bps") if shared_count <= 1 else None,
                 "if_high_speed": switch_interface.get("if_high_speed"),
                 "shared_port": shared_count > 1,
                 "shared_endpoint_count": shared_count,
@@ -1425,22 +1630,26 @@ class WatchMeState:
             endpoint_interface["if_high_speed"] = traffic["if_high_speed"]
             endpoint_interface["admin_status"] = switch_interface.get("admin_status", endpoint_interface.get("admin_status", "unknown"))
             endpoint_interface["oper_status"] = switch_interface.get("oper_status", endpoint_interface.get("oper_status", "observed"))
-            endpoint_interface["in_errors"] = switch_interface.get("out_errors") or 0
-            endpoint_interface["out_errors"] = switch_interface.get("in_errors") or 0
-            endpoint_interface["in_discards"] = switch_interface.get("out_discards") or 0
-            endpoint_interface["out_discards"] = switch_interface.get("in_discards") or 0
+            for field in ("in_errors", "out_errors", "in_discards", "out_discards"):
+                endpoint_interface[field] = None
             endpoint_interface["traffic_source"] = "switch-port"
             endpoint_interface["switch_device_id"] = switch["id"]
             endpoint_interface["switch_interface_id"] = switch_interface["id"]
             endpoint_interface["switch_port"] = switch_interface.get("name") or link.get("local_port") or "unknown"
             endpoint_interface["traffic_note"] = traffic_note
+            endpoint_interface["shared_port"] = shared_count > 1
+            endpoint_interface["sampled_at"] = switch_interface.get("sampled_at")
+            endpoint_interface["measurement_quality"] = "missing" if switch_interface.get("measurement_quality") in {"missing", "stale"} else "shared-aggregate" if shared_count > 1 else "estimated"
+            endpoint_interface["measurement_source"] = "switch-port"
 
     def _interface_history_key(self, device_id: str, interface_id: str) -> str:
         return f"{device_id}::{interface_id}"
 
     def _record_interface_history(self, devices: list[dict[str, Any]]) -> None:
         now = time.time()
-        cutoff = now - INTERFACE_HISTORY_SECONDS
+        retention = int(self.metric_catalog_details.get("defaults", {}).get("retention_seconds") or INTERFACE_HISTORY_SECONDS)
+        sample_cap = int(self.metric_catalog_details.get("defaults", {}).get("max_samples_per_target") or INTERFACE_HISTORY_CAP)
+        cutoff = now - retention
         active_keys: set[str] = set()
         for device in devices:
             device_id = device.get("id")
@@ -1453,19 +1662,31 @@ class WatchMeState:
                 key = self._interface_history_key(device_id, interface_id)
                 active_keys.add(key)
                 samples = self.interface_history.setdefault(key, [])
+                ts = interface.get("sampled_at")
+                if ts is None and self.mode == "live":
+                    continue
+                ts = float(ts or now)
+                if samples and float(samples[-1].get("ts", 0)) >= ts:
+                    continue
                 metric_samples = build_interface_metric_samples(
                     self.metric_catalog_details,
                     device,
                     interface,
-                    now,
+                    ts,
                 )
                 traffic_missing = interface.get("in_bps") is None and interface.get("out_bps") is None
                 samples.append(
                     {
-                        "ts": now,
+                        "ts": ts,
                         "in_bps": interface.get("in_bps"),
                         "out_bps": interface.get("out_bps"),
-                        "quality": "missing" if traffic_missing else "ok",
+                        "in_sampled_at": interface.get("in_sampled_at"),
+                        "out_sampled_at": interface.get("out_sampled_at"),
+                        "quality": "missing" if traffic_missing and not interface.get("shared_port") else interface.get("measurement_quality") or ("demo" if self.mode == "mock" else "unverified"),
+                        "source": interface.get("traffic_source") or interface.get("measurement_source") or ("demo" if self.mode == "mock" else "unknown"),
+                        "shared_port": bool(interface.get("shared_port")),
+                        "switch_device_id": interface.get("switch_device_id"),
+                        "switch_interface_id": interface.get("switch_interface_id"),
                         "metrics": metric_samples,
                     }
                 )
@@ -1473,14 +1694,14 @@ class WatchMeState:
                     sample
                     for sample in samples
                     if float(sample.get("ts", 0) or 0) >= cutoff
-                ][-INTERFACE_HISTORY_CAP:]
+                ][-sample_cap:]
 
         for key in list(self.interface_history):
             samples = [
                 sample
                 for sample in self.interface_history[key]
                 if float(sample.get("ts", 0) or 0) >= cutoff
-            ][-INTERFACE_HISTORY_CAP:]
+            ][-sample_cap:]
             if samples or key in active_keys:
                 self.interface_history[key] = samples
             else:
@@ -1814,6 +2035,7 @@ class WatchMeState:
 
     def _deduplicate_observed_topology(self) -> bool:
         changed = self._clear_seen_observed_link_stale_flags()
+        changed = self._deduplicate_equivalent_observations() or changed
         changed = self._deduplicate_resolved_pending_devices() or changed
         devices_by_id = {device.get("id"): device for device in self.devices if device.get("id")}
         interface_index = self._interface_index_by_id(devices_by_id)
@@ -1831,6 +2053,55 @@ class WatchMeState:
             infrastructure_ports,
         ) or changed
         return changed
+
+    def _deduplicate_equivalent_observations(self) -> bool:
+        # Port descriptions/segments identify observations on a port, not new assets.
+        groups, remap, interfaces = {}, {}, {}
+        for device in self.devices:
+            key = None
+            if device.get("status") == "pending":
+                chassis = self._mac_label_key(device.get("chassis_id"))
+                if chassis:
+                    key = ("lldp-chassis", chassis)
+            elif device.get("device_type") == "segment" or (
+                str(device.get("observed_source") or "").upper() == "PORT-DESCRIPTION"
+                and not self._device_mac_label_key(device)
+            ):
+                source = device.get("seed_key")
+                port = str(device.get("observed_local_port") or "").strip().casefold()
+                if source and port:
+                    key = (device.get("device_type"), source, port)
+            if key is None:
+                continue
+            canonical = groups.setdefault(key, device)
+            if canonical is device:
+                continue
+            remap[device["id"]] = canonical["id"]
+            old_ports, new_ports = device.get("interfaces", []), canonical.get("interfaces", [])
+            if len(old_ports) == len(new_ports) == 1:
+                interfaces[old_ports[0]["id"]] = new_ports[0]["id"]
+            if not canonical.get("layout") and device.get("layout"):
+                canonical["layout"] = deepcopy(device["layout"])
+            if device["id"] in self.device_labels and canonical["id"] not in self.device_labels:
+                self.device_labels[canonical["id"]] = deepcopy(self.device_labels[device["id"]])
+                self._apply_device_label_to_device(canonical)
+        if not remap:
+            return False
+        self.devices = [device for device in self.devices if device["id"] not in remap]
+        links = {}
+        for raw in self.links:
+            link = deepcopy(raw)
+            for field in ("from", "to"):
+                link[field] = remap.get(link.get(field), link.get(field))
+            for field in ("from_interface", "to_interface"):
+                if link.get(field) in interfaces:
+                    link[field] = interfaces[link[field]]
+            if link.get("from") == link.get("to"):
+                continue
+            link["id"] = self._stable_link_id(link)
+            links[link["id"]] = {**links.get(link["id"], {}), **link}
+        self.links = list(links.values())
+        return True
 
     def _clear_seen_observed_link_stale_flags(self) -> bool:
         changed = False
@@ -1872,7 +2143,7 @@ class WatchMeState:
         for old_id, new_id in remap.items():
             resolved = devices_by_id.get(old_id)
             active = devices_by_id.get(new_id)
-            if resolved and active and resolved.get("layout") and active.get("layout", {}).get("source") != "manual":
+            if resolved and active and resolved.get("layout") and active.get("layout", {}).get("source") not in {"manual", "saved-map"}:
                 active["layout"] = resolved["layout"]
 
         self.devices = [device for device in self.devices if str(device.get("id") or "") not in remap]
@@ -2370,12 +2641,14 @@ class WatchMeState:
                 if interface.get("if_phys_address")
             }
             device_mac = self._normalize_identifier(device.get("mac") or device.get("observed_mac"))
-            if candidate_lldp_name and candidate_lldp_name == device_name:
-                return device_id
-            if candidate_name and candidate_name == device_name:
-                return device_id
             if candidate_fp and device_fp and candidate_fp == device_fp:
                 return device_id
+            named = candidate_lldp_name == device_name or candidate_name == device_name
+            # A hostname is a hint, never grounds to override a conflicting hardware identity.
+            if named and not candidate_chassis and not candidate_mac and not candidate_fp:
+                name_matches = [item for item in devices_by_id.values() if (item.get("name") or "").strip().lower() == device_name]
+                if len(name_matches) == 1:
+                    return device_id
             if candidate_chassis and device_chassis and candidate_chassis == device_chassis:
                 return device_id
             if candidate_fp and candidate_fp in interface_ids:
@@ -2419,9 +2692,6 @@ class WatchMeState:
                 (pending.get("lldp_sys_name") or "").strip().lower(),
             }
             pending_names.discard("")
-            if device_name and not device_name.startswith("lldp neighbor") and device_name in pending_names:
-                return pending["id"]
-
             pending_identifiers = {
                 self._normalize_identifier(pending.get("fingerprint")),
                 self._normalize_identifier(pending.get("chassis_id")),
@@ -2431,7 +2701,15 @@ class WatchMeState:
                 return pending["id"]
 
         if len(unique_ip_matches) == 1:
-            return unique_ip_matches[0]
+            pending = devices_by_id[unique_ip_matches[0]]
+            pending_chassis = self._normalize_identifier(pending.get("chassis_id"))
+            if not pending_chassis or not device_chassis or pending_chassis in device_identifiers:
+                return pending["id"]
+        name_matches = [item for item in pending_devices if device_name and device_name in {
+            (item.get("name") or "").strip().lower(), (item.get("lldp_sys_name") or "").strip().lower()}
+            and not self._normalize_identifier(item.get("chassis_id")) and not device_identifiers]
+        if len(name_matches) == 1:
+            return name_matches[0]["id"]
         return None
 
     def _normalize_identifier(self, value: Any) -> str:
@@ -2599,6 +2877,7 @@ class WatchMeState:
             link["id"] = self._stable_link_id(link)
             existing = merged.get(link["id"], {})
             existing.pop("evidence_sources", None)
+            existing.pop("reciprocal_ports_verified", None)
             existing.pop("revalidation_reason", None)
             existing.pop("topology_decision", None)
             link.pop("topology_decision", None)
@@ -2720,19 +2999,29 @@ class WatchMeState:
             for other in self.links:
                 if link is other or other.get("needs_confirmation"):
                     continue
-                if link.get("from") == other.get("to") and link.get("to") == other.get("from"):
+                if not str(link.get("evidence") or "").lower().startswith("lldp") or not str(other.get("evidence") or "").lower().startswith("lldp"):
+                    continue
+                ids_match = (bool(link.get("from_interface") and link.get("to_interface"))
+                             and link.get("from_interface") == other.get("to_interface")
+                             and link.get("to_interface") == other.get("from_interface"))
+                ports_match = (all(item.get(field) for item in (link, other) for field in ("local_port", "remote_port"))
+                               and str(link["local_port"]).strip().casefold() == str(other["remote_port"]).strip().casefold()
+                               and str(link["remote_port"]).strip().casefold() == str(other["local_port"]).strip().casefold())
+                if link.get("from") == other.get("to") and link.get("to") == other.get("from") and (ids_match or ports_match):
                     link["status"] = "confirmed"
                     other["status"] = "confirmed"
                     link["evidence"] = "LLDP both sides"
                     other["evidence"] = "LLDP both sides"
+                    link["reciprocal_ports_verified"] = True
+                    other["reciprocal_ports_verified"] = True
                     link.pop("evidence_sources", None)
                     other.pop("evidence_sources", None)
 
     def _alerts_from_live_devices(self, devices: list[dict[str, Any]]) -> list[dict[str, Any]]:
         alerts: list[dict[str, Any]] = []
         thresholds = self.settings.get("thresholds", {})
-        error_threshold = int(thresholds.get("interface_error_counter", 1) or 1)
-        discard_threshold = int(thresholds.get("interface_discard_counter", 1) or 1)
+        error_threshold = max(0.001, float(thresholds.get("interface_error_rate", 1) or 1))
+        discard_threshold = max(0.001, float(thresholds.get("interface_discard_rate", 1) or 1))
         for device in devices:
             if not device.get("alerting_enabled"):
                 continue
@@ -2751,7 +3040,7 @@ class WatchMeState:
                     }
                 )
             for interface in device.get("interfaces", []):
-                if interface.get("admin_status") == "up" and interface.get("oper_status") not in {"up", "unknown"}:
+                if interface.get("admin_status") == "up" and interface.get("oper_status") not in {"up", "unknown", None}:
                     alerts.append(
                         {
                             "id": f"live-alert-{interface['id']}",
@@ -2764,35 +3053,41 @@ class WatchMeState:
                             "created_at": now_iso(),
                         }
                     )
-                errors = int(interface.get("in_errors") or 0) + int(interface.get("out_errors") or 0)
-                discards = int(interface.get("in_discards") or 0) + int(interface.get("out_discards") or 0)
-                if errors >= error_threshold:
+                errors = float(interface.get("in_error_rate") or 0) + float(interface.get("out_error_rate") or 0)
+                discards = float(interface.get("in_discard_rate") or 0) + float(interface.get("out_discard_rate") or 0)
+                rate_observable = device.get("status") == "up" and interface.get("measurement_quality") not in {"missing", "stale"}
+                if rate_observable and errors >= error_threshold:
                     alerts.append(
                         {
                             "id": f"live-alert-errors-{interface['id']}",
                             "device_id": device["id"],
                             "interface_id": interface["id"],
-                            "title": f"{interface['name']} error counters",
-                            "detail": f"live SNMP: {errors} cumulative input/output errors",
+                            "title": f"{interface['name']} error rate",
+                            "detail": f"live SNMP: {errors:g} input/output errors per second",
                             "severity": "warning",
                             "state": "active",
                             "created_at": now_iso(),
                         }
                     )
-                if discards >= discard_threshold:
+                if rate_observable and discards >= discard_threshold:
                     alerts.append(
                         {
                             "id": f"live-alert-discards-{interface['id']}",
                             "device_id": device["id"],
                             "interface_id": interface["id"],
-                            "title": f"{interface['name']} discard counters",
-                            "detail": f"live SNMP: {discards} cumulative input/output discards",
+                            "title": f"{interface['name']} discard rate",
+                            "detail": f"live SNMP: {discards:g} input/output discards per second",
                             "severity": "warning",
                             "state": "active",
                             "created_at": now_iso(),
                         }
                     )
         return alerts
+
+    def _alert_transition(self, alert: dict[str, Any], state: str, reason: str = "observation") -> None:
+        transitions = alert.setdefault("transitions", [])
+        transitions.append({"at": now_iso(), "state": state, "reason": reason})
+        alert["transitions"] = transitions[-100:]
 
     def _sync_alerts_from_devices(self) -> None:
         generated = self._alerts_from_live_devices(self.devices)
@@ -2803,18 +3098,57 @@ class WatchMeState:
         for alert_id, alert in generated_by_id.items():
             existing = existing_by_id.get(alert_id)
             if existing:
-                alert["created_at"] = existing.get("created_at", alert["created_at"])
+                alert["transitions"] = deepcopy(existing.get("transitions", []))
+                alert["episodes"] = deepcopy(existing.get("episodes", []))
+                if existing.get("state") == "resolved":
+                    alert["episodes"].append({field: deepcopy(existing.get(field)) for field in ("created_at", "resolved_at", "acknowledged_at", "detail")})
+                    alert["episodes"] = alert["episodes"][-100:]
+                    self._alert_transition(alert, "active", "condition observed again")
+                else:
+                    alert["created_at"] = existing.get("created_at", alert["created_at"])
                 if existing.get("state") == "acknowledged":
                     alert["state"] = "acknowledged"
+                    alert["acknowledged_at"] = existing.get("acknowledged_at")
+            else:
+                self._alert_transition(alert, "active")
+            alert["quality"] = "observed"
             next_alerts.append(alert)
 
         for alert in self.alerts:
             alert_id = alert["id"]
             if not alert_id.startswith("live-alert-") or alert_id in generated_by_id:
                 continue
+            if alert.get("state") == "resolved":
+                try:
+                    resolved_at = datetime.fromisoformat(str(alert.get("resolved_at") or alert.get("created_at"))).timestamp()
+                except (ValueError, TypeError):
+                    resolved_at = time.time()
+                if time.time() - resolved_at < 7 * 86400:
+                    next_alerts.append(deepcopy(alert))
+                continue
+            device = self._device(alert.get("device_id"))
+            interface = next((item for item in (device or {}).get("interfaces", []) if item.get("id") == alert.get("interface_id")), None)
+            observable = bool(device and device.get("status") == "up")
+            if alert.get("interface_id") and interface is None:
+                observable = False
+            if interface is not None:
+                observable = observable and interface.get("oper_status") not in {"unknown", None} and interface.get("measurement_quality") not in {"missing", "stale"}
+                if "errors-" in alert_id:
+                    observable = observable and (interface.get("in_error_rate") is not None and interface.get("out_error_rate") is not None)
+                elif "discards-" in alert_id:
+                    observable = observable and (interface.get("in_discard_rate") is not None and interface.get("out_discard_rate") is not None)
+                else:
+                    observable = observable and interface.get("admin_status") not in {"unknown", None}
+            if not observable:
+                retained = deepcopy(alert)
+                retained["quality"] = "stale"
+                next_alerts.append(retained)
+                continue
             if alert.get("state") != "resolved":
                 resolved = deepcopy(alert)
                 resolved["state"] = "resolved"
+                resolved["resolved_at"] = now_iso()
+                self._alert_transition(resolved, "resolved", "condition no longer present")
                 resolved["detail"] = f"{resolved.get('detail', '')} (auto-resolved: condition no longer present)".strip()
                 next_alerts.append(resolved)
 

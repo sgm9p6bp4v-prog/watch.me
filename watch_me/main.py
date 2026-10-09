@@ -6,7 +6,7 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -22,6 +22,7 @@ from .smc import SmcSourceConfig, discover_smc
 from .snmp_live import SnmpSeedConfig, discover_seed
 from .state import WatchMeState
 from .storage import default_database_url
+from .persistence_merge import ConcurrentStateError
 
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -32,11 +33,17 @@ if not STATE_PATH.exists() and (ROOT_DIR / "data" / "netwatch_state.json").exist
 DATABASE_URL = default_database_url(ROOT_DIR)
 
 app = FastAPI(title="watch.me", version="0.1.0")
-state = WatchMeState(STATE_PATH, DATABASE_URL)
+state = WatchMeState(STATE_PATH, DATABASE_URL, load_history=False)
 poller_supervisor = PollerSupervisor(state, ROOT_DIR)
 subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
 seed_configs: dict[str, SnmpSeedConfig] = {}
 poll_lock = asyncio.Lock()
+
+
+@app.exception_handler(ConcurrentStateError)
+async def concurrent_edit(_request, exc: ConcurrentStateError) -> JSONResponse:
+    state.reload()
+    return JSONResponse(status_code=409, content={"detail": str(exc)})
 
 
 class SnmpSeedRequest(BaseModel):
@@ -122,7 +129,10 @@ async def shutdown() -> None:
 @app.get("/api/health")
 async def health() -> dict[str, Any]:
     state.reload()
-    return {"status": "ok", "service": "watch.me", "storage": state.storage_backend}
+    summary = state.operational_summary()
+    return {"status": "ok", "service": "watch.me", "storage": state.storage_backend,
+            "monitoring_status": summary["poll_health"]["status"],
+            "poller_alive": summary["poll_health"]["poller_alive"]}
 
 
 @app.get("/api/snapshot")
@@ -151,7 +161,7 @@ async def poll_runs(response: Response) -> dict[str, Any]:
 @app.get("/api/devices/{device_id}/history")
 async def device_history(device_id: str, response: Response) -> dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
-    state.reload(include_history=True)
+    state.reload()
     result = state.get_device_history(device_id)
     if result is None:
         raise HTTPException(status_code=404, detail="Device not found")
@@ -240,6 +250,7 @@ async def clear_live_inventory() -> dict[str, Any]:
 @app.post("/api/live/seed")
 async def add_live_seed(seed: SnmpSeedRequest) -> dict[str, Any]:
     state.reload()
+    generation = state.inventory_generation
     if seed.version == "2c" and not seed.community:
         raise HTTPException(status_code=400, detail="SNMPv2c community is required")
     if seed.version == "3" and not seed.username:
@@ -256,16 +267,22 @@ async def add_live_seed(seed: SnmpSeedRequest) -> dict[str, Any]:
         priv_protocol=seed.priv_protocol,
     )
     try:
-        discovery = await discover_seed(config, labeled_macs=set(state.mac_labels))
+        discovery = await asyncio.wait_for(discover_seed(config, labeled_macs=set(state.mac_labels)), timeout=120)
     except Exception as exc:
+        state.reload()
         event = state.add_event(f"Live seed failed for {seed.host}: {exc}")
         await publish({"type": "live.seed.failed", "event": event})
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+    state.reload()
+    if generation != state.inventory_generation:
+        raise HTTPException(status_code=409, detail="Inventory was cleared during discovery; add the host again")
     key = seed_key(config)
+    with state.deferred_persistence():
+        state.register_seed_credentials(seed_credentials_record(config))
+        state.register_live_seed(seed_metadata(config, discovery, discovery["device"].get("status", "unknown")))
+        result = state.import_live_discovery(discovery, key)
     seed_configs[key] = config
-    state.register_seed_credentials(seed_credentials_record(config))
-    state.register_live_seed(seed_metadata(config, discovery))
-    result = state.import_live_discovery(discovery, key)
+    result["snapshot"] = state.snapshot()
     await publish({"type": "live.seed.imported", "event": result["event"]})
     return {
         "seed": state.seeds,
@@ -279,19 +296,26 @@ async def add_live_seed(seed: SnmpSeedRequest) -> dict[str, Any]:
 @app.post("/api/live/smc")
 async def add_smc_source(source: SmcSourceRequest) -> dict[str, Any]:
     state.reload()
+    generation = state.inventory_generation
     try:
         config = SmcSourceConfig(
             host=source.host.strip(),
             port=source.port,
             scheme=source.scheme,
         )
-        discovery = await discover_smc(config)
+        discovery = await asyncio.wait_for(discover_smc(config), timeout=30)
     except Exception as exc:
+        state.reload()
         event = state.add_event(f"SMC host failed for {source.host}: {exc}")
         await publish({"type": "live.smc.failed", "event": event})
         raise HTTPException(status_code=502, detail=str(exc)) from exc
-    state.register_smc_source(discovery["source"])
-    result = state.import_smc_discovery(discovery, config.key)
+    state.reload()
+    if generation != state.inventory_generation:
+        raise HTTPException(status_code=409, detail="Inventory was cleared during discovery; add the host again")
+    with state.deferred_persistence():
+        state.register_smc_source(discovery["source"])
+        result = state.import_smc_discovery(discovery, config.key)
+    result["snapshot"] = state.snapshot()
     await publish({"type": "live.smc.imported", "event": result["event"]})
     return {
         "source": discovery["source"],

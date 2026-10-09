@@ -47,6 +47,16 @@ const appState = {
   historyDeviceId: "",
   historyOverlayOpen: false,
   deviceHistory: null,
+  historyGeneration: 0,
+  historyRequest: null,
+  historyRefreshTimer: null,
+  historyRefreshError: "",
+  snapshotRequest: null,
+  snapshotRefreshTimer: null,
+  initialViewReady: false,
+  eventSocket: null,
+  eventReconnectTimer: null,
+  eventReconnectAttempt: 0,
   particleAnimation: null,
   snapshot: {
     devices: [],
@@ -470,11 +480,28 @@ function letterizeLandingTitle() {
 }
 
 function formatBps(value) {
-  if (value === null || value === undefined) return "n/a";
+  value = historyNumber(value);
+  if (value === null) return "unknown";
   if (value >= 1_000_000_000) return `${(value / 1_000_000_000).toFixed(1)} Gbps`;
   if (value >= 1_000_000) return `${Math.round(value / 1_000_000)} Mbps`;
   if (value >= 1_000) return `${Math.round(value / 1_000)} Kbps`;
   return `${value} bps`;
+}
+
+function sumMeasurements(values) {
+  const numbers = values.map(historyNumber);
+  return numbers.length && numbers.every((value) => value !== null)
+    ? numbers.reduce((sum, value) => sum + value, 0) : null;
+}
+
+function formatRate(value, unit) {
+  const number = historyNumber(value);
+  return number === null ? "unknown" : `${Number(number.toPrecision(3))} ${unit}/s`;
+}
+
+function formatCount(value) {
+  const number = historyNumber(value);
+  return number === null ? "unknown" : String(number);
 }
 
 function formatSpeed(value) {
@@ -559,10 +586,20 @@ function getAlertCounts() {
   );
 }
 
-async function apiGet(path) {
-  const response = await fetch(path, { cache: "no-store" });
+async function apiGet(path, signal) {
+  const response = await fetch(path, { cache: "no-store", ...(signal ? { signal } : {}) });
   if (!response.ok) throw new Error(`${path} failed with ${response.status}`);
   return response.json();
+}
+
+async function refreshGet(path) {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 15000);
+  try {
+    return await apiGet(path, controller.signal);
+  } finally {
+    window.clearTimeout(timer);
+  }
 }
 
 async function apiPost(path) {
@@ -700,12 +737,15 @@ function getOperationalSummary() {
 
 function operationalTone(status) {
   if (["ok", "fresh", "strong", "succeeded"].includes(status)) return "ok";
-  if (["warning", "stale", "mixed", "partial"].includes(status)) return "warning";
-  if (["down", "failed"].includes(status)) return "down";
+  if (["warning", "stale", "mixed", "partial", "collection_stale"].includes(status)) return "warning";
+  if (["down", "failed", "progress_overdue"].includes(status)) return "down";
   return "neutral";
 }
 
 function renderProblemRows(problems) {
+  if (!Array.isArray(problems)) {
+    return `<li><span class="ops-problem-dot"></span><strong>Unknown</strong><small>Operational status unavailable</small></li>`;
+  }
   if (!problems?.length) {
     return `<li><span class="ops-problem-dot ok"></span><strong>Clear</strong><small>No open operational issue</small></li>`;
   }
@@ -730,19 +770,28 @@ function renderDashboardOps() {
   const poll = ops.poll_health || {};
   const topology = ops.topology_evidence || {};
   const latest = ops.latest_data || {};
-  const problems = ops.problems || [];
+  const problems = Array.isArray(ops.problems) ? ops.problems : null;
   const lastRun = poll.last_run || appState.snapshot.runtime?.last_poll_run || {};
-  const pollStatus = poll.poller_alive ? (lastRun.status || poll.poller_status || "running") : "offline";
-  const latestStatus = latest.status || "unknown";
+  const overdue = poll.progress_overdue === true || poll.status === "progress_overdue";
+  const collectionStale = poll.collection_stale === true || poll.status === "collection_stale";
+  const pollStatus = overdue ? "progress overdue" : collectionStale ? "collection stale"
+    : poll.poller_alive === false ? "offline"
+      : poll.poller_alive === true ? lastRun.status || poll.poller_status || "running" : poll.status || "unknown";
+  const pollTone = overdue ? "progress_overdue" : collectionStale ? "collection_stale"
+    : poll.poller_alive === false ? "down" : poll.status || pollStatus;
+  const missing = historyNumber(latest.missing_interfaces);
+  const stale = historyNumber(latest.stale_interfaces);
+  const latestStatus = latest.status === "fresh" && (missing > 0 || stale > 0) ? "partial" : latest.status || "unknown";
   const topologyStatus = topology.status || "empty";
-  const problemStatus = problems.length ? problems[0].severity || "warning" : "ok";
+  const problemStatus = problems?.length ? problems[0].severity || "warning"
+    : !problems ? "unknown" : overdue || collectionStale || ["partial", "stale", "unknown"].includes(latestStatus) ? "warning" : "ok";
   const tiles = [
     {
       label: "Poll Health",
       value: pollStatus,
-      status: poll.status || pollStatus,
+      status: pollTone,
       meta: `${poll.auto_poll ? `auto ${poll.interval_seconds || 30}s` : "manual"} / ${poll.poller_status || "unknown"}`,
-      detail: `last ${formatDurationMs(lastRun.duration_ms)} / ${lastRun.successes ?? 0} ok / ${lastRun.failures ?? 0} failed`
+      detail: `${overdue ? `no progress / run age ${formatAge(poll.run_age_seconds)}` : `last ${formatDurationMs(lastRun.duration_ms)}`} / ${formatCount(lastRun.successes)} ok / ${formatCount(lastRun.failures)} failed${overdue && collectionStale ? " / collection stale" : ""}`
     },
     {
       label: "Topology Evidence",
@@ -755,15 +804,16 @@ function renderDashboardOps() {
       label: "Latest Data",
       value: latestStatus,
       status: latestStatus,
-      meta: `newest ${formatAge(latest.latest_sample_age_seconds)} ago`,
-      detail: `${latest.interfaces_with_traffic || 0}/${latest.interfaces_total || 0} interfaces with traffic`
+      meta: historyNumber(latest.latest_sample_age_seconds) === null ? "Sample age unknown" : `newest sample ${formatAge(latest.latest_sample_age_seconds)} ago`,
+      detail: `${formatCount(latest.interfaces_total)} interfaces / ${formatCount(missing)} missing / ${formatCount(stale)} stale`
     },
     {
       label: "Problems",
-      value: String(problems.length || 0),
+      value: problems ? String(problems.length) : "unknown",
       status: problemStatus,
-      meta: problems[0]?.title || "no open problems",
-      detailHtml: `<ol class="ops-problem-list">${renderProblemRows(problems)}</ol>`
+      meta: problems?.[0]?.title || (problemStatus === "warning" ? "check poll/data status" : problems ? "no open problems" : "status unavailable"),
+      detailHtml: `<ol class="ops-problem-list">${renderProblemRows(problems?.length === 0 && problemStatus === "warning"
+        ? [{ severity: "warning", title: "Poll/data status", detail: "Incomplete or overdue observations" }] : problems)}</ol>`
     }
   ];
 
@@ -810,11 +860,31 @@ function setLiveSetupOpen(open, focusTarget = "seed") {
   }
 }
 
-async function loadSnapshot() {
-  appState.snapshot = await apiGet("/api/snapshot");
-  const backendState = document.getElementById("backendState");
-  if (backendState) backendState.textContent = "Connected";
-  renderAll();
+function loadSnapshot() {
+  if (appState.snapshotRequest) return appState.snapshotRequest;
+  const previous = appState.snapshot;
+  const request = refreshGet("/api/snapshot").then((snapshot) => {
+    // An action response applied during this GET is newer than its starting state.
+    if (appState.snapshot !== previous) return;
+    appState.snapshot = snapshot;
+    const backendState = document.getElementById("backendState");
+    if (backendState) backendState.textContent = "Snapshot received (measurement freshness is separate)";
+    renderAll();
+    if (!appState.initialViewReady) {
+      appState.initialViewReady = true;
+      const view = window.location.hash.replace("#", "");
+      if (view === "history" || viewMeta[view]) switchView(view, "auto");
+      else enterPresentationMode("home", "auto");
+    }
+  }).catch((error) => {
+    const backendState = document.getElementById("backendState");
+    if (backendState) backendState.textContent = `Snapshot unavailable; retrying: ${error.message}`;
+    throw error;
+  }).finally(() => {
+    if (appState.snapshotRequest === request) appState.snapshotRequest = null;
+  });
+  appState.snapshotRequest = request;
+  return request;
 }
 
 function renderKpis() {
@@ -850,6 +920,7 @@ function renderKpis() {
 
 function renderDashboardAlertDetail() {
   const alerts = appState.snapshot.alerts;
+  const thresholdSummary = renderAlertRateThresholds();
   if (alerts.length === 0) {
     return `
       <section class="dashboard-card-detail dashboard-alert-detail">
@@ -857,6 +928,7 @@ function renderDashboardAlertDetail() {
           <span>Alert queue</span>
           <strong>0</strong>
         </div>
+        ${thresholdSummary}
         <p class="dashboard-detail-empty">No active alert details yet.</p>
       </section>
     `;
@@ -868,6 +940,7 @@ function renderDashboardAlertDetail() {
         <span>Alert queue</span>
         <strong>${alerts.length}</strong>
       </div>
+      ${thresholdSummary}
       <div class="dashboard-alert-list">
         ${alerts
           .map((alert) => {
@@ -1063,18 +1136,16 @@ function renderPresentationDashboard() {
 
 function getDeviceSummary(device) {
   const interfaces = device.interfaces || [];
-  return interfaces.reduce(
-    (acc, iface) => {
-      if (iface.admin_status === "up") acc.adminUp += 1;
-      if (iface.oper_status === "up") acc.operUp += 1;
-      acc.inBps += iface.in_bps || 0;
-      acc.outBps += iface.out_bps || 0;
-      acc.errors += (iface.in_errors || 0) + (iface.out_errors || 0);
-      acc.discards += (iface.in_discards || 0) + (iface.out_discards || 0);
-      return acc;
-    },
-    { adminUp: 0, operUp: 0, inBps: 0, outBps: 0, errors: 0, discards: 0 }
-  );
+  return {
+    adminUp: interfaces.filter((iface) => iface.admin_status === "up").length,
+    operUp: interfaces.filter((iface) => iface.oper_status === "up").length,
+    inBps: sumMeasurements(interfaces.map((iface) => historySampleValue(iface, "in"))),
+    outBps: sumMeasurements(interfaces.map((iface) => historySampleValue(iface, "out"))),
+    errors: sumMeasurements(interfaces.flatMap((iface) => [iface.in_errors, iface.out_errors])),
+    discards: sumMeasurements(interfaces.flatMap((iface) => [iface.in_discards, iface.out_discards])),
+    errorRate: sumMeasurements(interfaces.flatMap((iface) => [metricSampleInfo(iface, "in_error_rate").value, metricSampleInfo(iface, "out_error_rate").value])),
+    discardRate: sumMeasurements(interfaces.flatMap((iface) => [metricSampleInfo(iface, "in_discard_rate").value, metricSampleInfo(iface, "out_discard_rate").value]))
+  };
 }
 
 function getEndpointTraffic(device) {
@@ -1083,16 +1154,38 @@ function getEndpointTraffic(device) {
 
 function formatEndpointTraffic(device) {
   const traffic = getEndpointTraffic(device);
-  if (!traffic) return "traffic n/a";
-  const suffix = traffic.shared_port ? " shared port" : "estimated";
-  return `${formatBps(traffic.endpoint_in_bps)} down / ${formatBps(traffic.endpoint_out_bps)} up (${suffix})`;
+  if (!traffic) return "Endpoint traffic unknown";
+  if (traffic.shared_port) {
+    return `Endpoint RX unknown / TX unknown; switch-port aggregate ${formatSwitchPortAggregate(getSwitchPortAggregate(null, device))}`;
+  }
+  return `${formatBps(traffic.endpoint_in_bps)} RX / ${formatBps(traffic.endpoint_out_bps)} TX (switch-port estimate)`;
+}
+
+function getSwitchPortAggregate(iface, device) {
+  const traffic = getEndpointTraffic(device);
+  const switchId = iface?.switch_device_id ?? traffic?.switch_device_id;
+  const interfaceId = iface?.switch_interface_id ?? traffic?.switch_interface_id;
+  const source = getDeviceById(switchId)?.interfaces?.find((item) => item.id === interfaceId);
+  if (source) return source;
+  return { in_bps: traffic?.switch_in_bps, out_bps: traffic?.switch_out_bps, quality: "unverified" };
+}
+
+function formatSwitchPortAggregate(traffic) {
+  return `RX ${formatBps(historySampleValue(traffic, "in"))} / TX ${formatBps(historySampleValue(traffic, "out"))}`;
+}
+
+function formatInterfaceRate(iface, kind) {
+  const value = sumMeasurements([metricSampleInfo(iface, `in_${kind}_rate`).value, metricSampleInfo(iface, `out_${kind}_rate`).value]);
+  return formatRate(value, kind === "error" ? "errors" : "discards");
 }
 
 function formatInterfaceTraffic(iface, device) {
-  if (iface.traffic_source === "switch-port") {
-    return `${formatBps(iface.in_bps)} down / ${formatBps(iface.out_bps)} up`;
+  const shared = iface.shared_port === true || iface.measurement_quality === "shared-aggregate"
+    || (iface.traffic_source === "switch-port" && getEndpointTraffic(device)?.shared_port === true);
+  if (shared) {
+    return `Endpoint RX unknown / TX unknown; switch-port aggregate ${formatSwitchPortAggregate(getSwitchPortAggregate(iface, device))}`;
   }
-  return `${formatBps(iface.in_bps)} in / ${formatBps(iface.out_bps)} out`;
+  return `RX ${formatBps(historySampleValue(iface, "in"))} / TX ${formatBps(historySampleValue(iface, "out"))}${iface.traffic_source === "switch-port" ? " (switch-port estimate)" : ""}`;
 }
 
 function normalizeMacKey(value) {
@@ -1270,7 +1363,8 @@ function renderPresentationDeviceInterfaces(device) {
             <span>${escapeHtml(formatInterfaceTraffic(iface, device))}</span>
             <span>${escapeHtml(formatInterfaceVlans(iface))}</span>
             ${iface.traffic_source === "switch-port" ? `<span>${escapeHtml(iface.traffic_note || "estimated from switch port")}</span>` : ""}
-            <span>${escapeHtml(String((iface.in_errors || 0) + (iface.out_errors || 0)))} errors / ${escapeHtml(String((iface.in_discards || 0) + (iface.out_discards || 0)))} discards</span>
+            <span>Quality: ${escapeHtml(iface.measurement_quality ?? iface.quality ?? "unspecified")}</span>
+            <span>Error rate: ${escapeHtml(formatInterfaceRate(iface, "error"))} / Discard rate: ${escapeHtml(formatInterfaceRate(iface, "discard"))}</span>
           </div>
           <span class="device-interface-state ${escapeHtml(iface.oper_status || "unknown")}">${escapeHtml(iface.admin_status || "n/a")} / ${escapeHtml(iface.oper_status || "n/a")}</span>
         </li>
@@ -1390,13 +1484,12 @@ function renderPresentationDevices() {
         ? "NIC-specific LLDP links"
         : device.observed_local_port || device.lldp_local_port || "n/a";
       const trafficLabel = endpointTraffic
-        ? `${formatBps(endpointTraffic.endpoint_in_bps)} down<br>${formatBps(endpointTraffic.endpoint_out_bps)} up`
-        : `${formatBps(summary.inBps)} in<br>${formatBps(summary.outBps)} out`;
+        ? `RX ${formatBps(endpointTraffic.shared_port ? null : endpointTraffic.endpoint_in_bps)}<br>TX ${formatBps(endpointTraffic.shared_port ? null : endpointTraffic.endpoint_out_bps)}`
+        : `RX ${formatBps(summary.inBps)}<br>TX ${formatBps(summary.outBps)}`;
       const trafficSourceLabel = endpointTraffic
-        ? `${endpointTraffic.switch_name || "switch"} / ${endpointTraffic.switch_port || portLabel}${endpointTraffic.shared_port ? ` / ${endpointTraffic.shared_endpoint_count} endpoints` : ""}`
-        : device.device_type === "media-server"
-          ? "matched switch-port counters"
-          : "direct interface counters";
+        ? `${endpointTraffic.switch_name || "switch"} / ${endpointTraffic.switch_port || portLabel}${endpointTraffic.shared_port ? " / shared aggregate, not endpoint traffic" : " / estimated"}`
+        : [...new Set(interfaces.map((iface) => iface.traffic_source ?? iface.measurement_source ?? "unspecified"))].join(", ") || "unspecified";
+      const trafficQuality = [...new Set(interfaces.map((iface) => iface.measurement_quality ?? iface.quality ?? "unspecified"))].join(", ") || "unknown";
       const vlanSummary = summarizeDeviceVlans(device);
       const observedMacs = device.observed_macs || [];
       const observedMacList = observedMacs.slice(0, 6).map((mac) => escapeHtml(mac)).join("<br>");
@@ -1432,9 +1525,11 @@ function renderPresentationDevices() {
               <div class="device-fact"><span>Interfaces</span><strong>${device.device_type === "media-server" ? `${interfaces.length} SMC adapters` : `${summary.operUp}/${interfaces.length} oper up`}</strong></div>
               ${device.device_type === "media-server" ? renderSmcDeviceFacts(device) : ""}
               <div class="device-fact"><span>Traffic</span><strong>${trafficLabel}</strong></div>
+              ${endpointTraffic?.shared_port ? `<div class="device-fact"><span>Switch-port aggregate / NOT individual endpoint traffic</span><strong>${escapeHtml(formatSwitchPortAggregate(getSwitchPortAggregate(null, device)))}</strong></div>` : ""}
               <div class="device-fact"><span>VLANs</span><strong>${escapeHtml(vlanSummary)}</strong></div>
               <div class="device-fact"><span>Traffic source</span><strong>${escapeHtml(trafficSourceLabel)}</strong></div>
-              <div class="device-fact"><span>Errors</span><strong>${summary.errors} errors<br>${summary.discards} discards</strong></div>
+              <div class="device-fact"><span>Traffic quality</span><strong>${escapeHtml(trafficQuality)}</strong></div>
+              <div class="device-fact"><span>Error / discard rate</span><strong>${escapeHtml(formatRate(summary.errorRate, "errors"))}<br>${escapeHtml(formatRate(summary.discardRate, "discards"))}</strong></div>
             </div>
             ${renderMacLabelEditor(device)}
             <ol class="device-interface-list">
@@ -1496,71 +1591,163 @@ function openMonitorForDevice(deviceId, behavior = "smooth") {
 }
 
 function setHistoryOverlayOpen(open, updateHash = true) {
+  if (!open && appState.historyOverlayOpen) appState.historyGeneration += 1;
   appState.historyOverlayOpen = open;
   document.body.classList.toggle("history-overlay-open", open);
   if (open) {
+    startHistoryRefresh();
     cancelPresentationScroll();
     if (updateHash && window.location.hash !== "#history") {
       history.pushState(null, "", "#history");
     }
-  } else if (updateHash && window.location.hash === "#history") {
-    history.pushState(null, "", "#devices");
+  } else {
+    if (appState.historyRefreshTimer !== null) window.clearInterval(appState.historyRefreshTimer);
+    appState.historyRefreshTimer = null;
+    if (updateHash && window.location.hash === "#history") history.pushState(null, "", "#devices");
   }
 }
 
 async function openDeviceHistory(deviceId, behavior = "smooth") {
   if (!getDeviceById(deviceId)) return;
-  appState.selectedDeviceId = deviceId;
+  const changed = appState.historyDeviceId !== deviceId;
+  if (changed || !appState.historyOverlayOpen) appState.historyGeneration += 1;
   appState.historyDeviceId = deviceId;
-  const index = getMonitorDevices().findIndex((device) => device.id === deviceId);
-  if (index >= 0) appState.selectedDeviceIndex = index;
-  enterPresentationMode("devices", behavior);
-  try {
-    appState.deviceHistory = await apiGet(`/api/devices/${encodeURIComponent(deviceId)}/history`);
-  } catch (error) {
-    appState.deviceHistory = { error: error.message, device: getDeviceById(deviceId), interfaces: [] };
+  appState.historyRefreshError = "";
+  if (changed) {
+    appState.deviceHistory = null;
+    const section = document.getElementById("deviceHistory");
+    if (section) section.scrollTop = 0;
   }
-  renderDeviceHistory();
+  if (!appState.historyOverlayOpen) enterPresentationMode("devices", behavior);
   setHistoryOverlayOpen(true);
+  renderDeviceHistory();
+  await refreshDeviceHistory();
 }
 
-function historySampleValue(sample) {
-  const inBps = Number(sample?.in_bps || 0);
-  const outBps = Number(sample?.out_bps || 0);
-  return Math.max(0, inBps, outBps);
+function startHistoryRefresh() {
+  if (appState.historyRefreshTimer !== null) return;
+  appState.historyRefreshTimer = window.setInterval(() => refreshDeviceHistory(), 10000);
 }
 
-function historyBuckets(samples, columns = 18) {
-  const now = Date.now() / 1000;
-  const start = now - 3600;
-  const width = 3600 / columns;
-  const buckets = Array.from({ length: columns }, () => []);
-  samples.forEach((sample) => {
-    const ts = Number(sample.ts || 0);
-    if (!Number.isFinite(ts)) return;
-    const index = clamp(Math.floor((ts - start) / width), 0, columns - 1);
-    buckets[index].push(historySampleValue(sample));
+function refreshDeviceHistory() {
+  if (!appState.historyOverlayOpen || !appState.historyDeviceId) return Promise.resolve();
+  const deviceId = appState.historyDeviceId;
+  const generation = appState.historyGeneration;
+  const pending = appState.historyRequest;
+  if (pending) {
+    if (pending.deviceId === deviceId && pending.generation === generation) return pending.promise;
+    return pending.promise.then(() => refreshDeviceHistory());
+  }
+  const current = () => appState.historyOverlayOpen
+    && appState.historyDeviceId === deviceId && appState.historyGeneration === generation;
+  const promise = refreshGet(`/api/devices/${encodeURIComponent(deviceId)}/history`).then((result) => {
+    if (!current()) return;
+    if (result.device?.id && result.device.id !== deviceId) throw new Error("History device mismatch");
+    appState.deviceHistory = result;
+    appState.historyRefreshError = "";
+    renderDeviceHistory();
+  }).catch((error) => {
+    if (!current()) return;
+    appState.historyRefreshError = error.message;
+    renderDeviceHistory();
+  }).finally(() => {
+    if (appState.historyRequest?.promise === promise) appState.historyRequest = null;
   });
-  return buckets.map((bucket) => (bucket.length ? Math.max(...bucket) : 0));
+  appState.historyRequest = { deviceId, generation, promise };
+  return promise;
 }
 
-function renderHistoryGrid(samples, capacity) {
-  const columns = 18;
+function historyNumber(value) {
+  if (value === null || value === undefined || typeof value === "boolean"
+    || (typeof value !== "number" && typeof value !== "string") || String(value).trim() === "") return null;
+  const number = Number(value);
+  return Number.isFinite(number) && number >= 0 ? number : null;
+}
+
+function metricSampleInfo(sample, field) {
+  const direction = field.split("_")[0];
+  const metric = Array.isArray(sample?.metrics) ? sample.metrics.find((item) => item?.metric === `interface.${field}`) : null;
+  const quality = sample?.[`${direction}_quality`] ?? metric?.quality ?? sample?.quality ?? sample?.measurement_quality;
+  const source = sample?.[`${direction}_source`] ?? metric?.source ?? sample?.source ?? sample?.measurement_source ?? sample?.traffic_source;
+  if (sample?.shared_port === true || [quality, sample?.quality, sample?.measurement_quality].includes("shared-aggregate")) {
+    return { value: null, quality: "shared-aggregate", source };
+  }
+  let value = historyNumber(sample?.[field]);
+  if (quality != null && !["ok", "good", "valid", "measured", "observed", "estimated", "inferred", "aggregate", "partial", "unverified", "demo"]
+    .includes(String(quality).toLowerCase())) value = null;
+  if (["cache", "cached", "fallback", "snapshot-fallback"].includes(String(source).toLowerCase())) value = null;
+  return { value, quality, source };
+}
+
+function historySampleValue(sample, direction = "in") {
+  return metricSampleInfo(sample, `${direction}_bps`).value;
+}
+
+function historyBuckets(samples, direction = "in", columns = 18, now = Date.now() / 1000, windowSeconds = 3600) {
+  const start = now - windowSeconds;
+  const width = windowSeconds / columns;
+  const buckets = Array.from({ length: columns }, () => ({ value: null, sampleCount: 0, gapCount: 0, qualities: [], sources: [] }));
+  samples.forEach((sample) => {
+    const ts = historyNumber(sample?.ts);
+    if (ts === null || ts < start || ts > now) return;
+    const index = Math.min(Math.floor((ts - start) / width), columns - 1);
+    const bucket = buckets[index];
+    const info = metricSampleInfo(sample, `${direction}_bps`);
+    const value = info.value;
+    bucket.sampleCount += 1;
+    if (value === null) bucket.gapCount += 1;
+    else bucket.value = bucket.value === null ? value : Math.max(bucket.value, value);
+    const quality = info.quality ?? "unspecified (legacy)";
+    const source = info.source ?? "unspecified (legacy)";
+    if (!bucket.qualities.includes(quality)) bucket.qualities.push(quality);
+    if (!bucket.sources.includes(source)) bucket.sources.push(source);
+  });
+  return buckets;
+}
+
+function historyTime(ts) {
+  return new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
+function historyDuration(seconds) {
+  const rounded = Math.round(seconds);
+  return rounded % 60 === 0 ? `${rounded / 60} min` : `${Math.floor(rounded / 60)} min ${rounded % 60} s`;
+}
+
+function renderHistoryGrid(buckets, denominator, direction, now, windowSeconds) {
   const rows = 7;
-  const values = historyBuckets(samples, columns);
-  const maxObserved = Math.max(...values, 1);
-  const maxCapacity = Number(capacity || 0) > 0 ? Number(capacity) * 1_000_000 : 0;
-  const denominator = Math.max(maxObserved, maxCapacity * 0.18, 1);
+  const columns = buckets.length;
+  const details = buckets.map((bucket, column) => {
+    const from = now - windowSeconds + column * windowSeconds / columns;
+    return escapeHtml(`${direction} ${historyTime(from)} - ${historyTime(from + windowSeconds / columns)}: ${bucket.value === null ? "gap" : `${formatBps(bucket.value)} peak (max)`}; ${bucket.gapCount} missing/invalid samples; quality: ${bucket.qualities.join(", ") || "no samples"}; source: ${bucket.sources.join(", ") || "no samples"}`);
+  });
   let cells = "";
   for (let row = 0; row < rows; row += 1) {
     for (let column = 0; column < columns; column += 1) {
-      const normalized = values[column] / denominator;
-      const height = Math.max(values[column] > 0 ? 1 : 0, Math.round(normalized * rows));
+      const bucket = buckets[column];
+      const value = bucket.value;
+      const height = value === null ? 0 : Math.max(value > 0 ? 1 : 0, Math.round(value / denominator * rows));
       const active = rows - row <= height;
-      cells += `<span class="history-pill ${active ? "is-active" : ""}" aria-hidden="true"></span>`;
+      const state = value === null ? "is-gap" : value === 0 && row === rows - 1 ? "is-zero" : active ? "is-active" : "";
+      cells += `<span class="history-pill ${state}${value !== null && bucket.gapCount ? " is-partial" : ""}" title="${details[column]}" aria-hidden="true"></span>`;
     }
   }
   return cells;
+}
+
+function updateHistoryList(list, html) {
+  if (list.innerHTML === html) return;
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  const existing = new Map(Array.from(list.children, (card) => [card.dataset.historyInterface, card]));
+  const incoming = Array.from(template.content.children);
+  incoming.forEach((next, index) => {
+    const card = existing.get(next.dataset.historyInterface) || next;
+    if (card !== next && card.innerHTML !== next.innerHTML) card.innerHTML = next.innerHTML;
+    if (list.children[index] !== card) list.insertBefore(card, list.children[index] || null);
+    existing.delete(next.dataset.historyInterface);
+  });
+  existing.forEach((card) => card.remove());
 }
 
 function renderDeviceHistory() {
@@ -1578,36 +1765,91 @@ function renderDeviceHistory() {
     return;
   }
 
+  const windowSeconds = historyNumber(appState.deviceHistory?.window_seconds) || 3600;
+  const windowLabel = document.querySelector("#deviceHistory .history-head > div > span");
+  if (windowLabel) windowLabel.textContent = windowSeconds === 3600 ? "Last Hour" : `Last ${historyDuration(windowSeconds)}`;
   title.textContent = device.name || "Interface History";
   meta.textContent = `${device.ip || "unknown"} / ${device.vendor || "unknown"} / ${device.model || "unknown"}`;
+  if (appState.historyRefreshError) meta.textContent += ` / History refresh failed; retained data, retrying: ${appState.historyRefreshError}`;
   const interfaces = appState.deviceHistory?.interfaces || [];
   if (appState.deviceHistory?.error) {
     list.innerHTML = `<article class="history-empty">${escapeHtml(appState.deviceHistory.error)}</article>`;
     return;
   }
   if (interfaces.length === 0) {
-    list.innerHTML = `<article class="history-empty">No interfaces available</article>`;
+    list.innerHTML = `<article class="history-empty">${appState.historyRefreshError ? "History unavailable; retrying" : appState.deviceHistory ? "No interfaces available" : "Loading history"}</article>`;
     return;
   }
 
-  list.innerHTML = interfaces
-    .map((iface) => {
-      const samples = iface.samples || [];
-      const latest = samples[samples.length - 1] || {};
+  const scrollTop = section.scrollTop;
+  const now = Date.now() / 1000;
+  const staleSeconds = historyNumber(appState.deviceHistory?.stale_threshold_seconds)
+    || historyNumber(appState.snapshot.operational_summary?.latest_data?.stale_threshold_seconds)
+    || Math.max(120, (historyNumber(appState.snapshot.settings?.polling?.backend_interval_seconds) || 30) * 3);
+  const html = interfaces
+    .map((iface, index) => {
+      const samples = Array.isArray(iface.samples) ? iface.samples.map((sample) => ({ ...sample, shared_port: sample?.shared_port ?? iface.shared_port })) : [];
+      const inWindow = samples.filter((sample) => {
+        const ts = historyNumber(sample?.ts);
+        return ts !== null && ts >= now - windowSeconds && ts <= now;
+      });
+      const latest = inWindow.reduce((last, sample) => !last || Number(sample.ts) >= Number(last.ts) ? sample : last, null);
+      const stale = latest && now - Number(latest.ts) > staleSeconds;
+      const rx = historyBuckets(samples, "in", 18, now, windowSeconds);
+      const tx = historyBuckets(samples, "out", 18, now, windowSeconds);
+      const observedPeak = Math.max(0, ...rx.concat(tx).filter((bucket) => bucket.value !== null).map((bucket) => bucket.value));
+      const capacity = (historyNumber(iface.if_high_speed) || 0) * 1_000_000;
+      const denominator = Math.max(observedPeak, capacity, 1);
+      const scale = capacity >= observedPeak && capacity > 0 ? "link capacity"
+        : observedPeak > 0 ? "adaptive observed peak" : "minimum display scale; no positive observations";
+      const liveDevice = getDeviceById(device.id);
+      const liveInterface = liveDevice?.interfaces?.find((item) => item.id === iface.id);
+      const source = iface.traffic_source ?? iface.source ?? liveInterface?.traffic_source ?? "unspecified (legacy)";
+      const sampleSources = [...new Set(rx.concat(tx).flatMap((bucket) => bucket.sources))];
+      const qualities = [...new Set(rx.concat(tx).flatMap((bucket) => bucket.qualities))];
+      const shared = iface.shared_port === true || inWindow.some((sample) => sample.shared_port === true)
+        || (iface.shared_port == null && (liveInterface?.shared_port === true || liveDevice?.observed_traffic?.shared_port === true));
+      const switchPort = source === "switch-port" || sampleSources.includes("switch-port");
+      const note = iface.traffic_note ?? liveInterface?.traffic_note ?? "";
+      const scope = shared ? "Shared switchport aggregate / NOT individual endpoint traffic"
+        : switchPort ? "Switchport-derived estimate / NOT an individual endpoint measurement" : "";
+      const rxQuality = metricSampleInfo(latest, "in_bps").quality ?? "unspecified (legacy)";
+      const txQuality = metricSampleInfo(latest, "out_bps").quality ?? "unspecified (legacy)";
+      const quality = stale ? `stale (older than ${historyDuration(staleSeconds)})`
+        : !latest ? "no samples" : rxQuality === txQuality ? rxQuality : `RX ${rxQuality} / TX ${txQuality}`;
+      const latestLabel = latest ? `Latest sample ${historyTime(Number(latest.ts))}` : "No samples in window";
+      const charts = [["RX", rx], ["TX", tx]].map(([direction, buckets]) => {
+        const values = buckets.map((bucket, column) => `${column + 1}: ${bucket.value === null ? "gap" : formatBps(bucket.value)}${bucket.gapCount && bucket.value !== null ? " (partial)" : ""}`).join("; ");
+        return `<div class="history-direction"><span class="history-direction-label">${direction}</span>
+          <div class="history-pill-grid" role="img" aria-label="${escapeHtml(`${direction} per-bucket peak (max); full scale ${formatBps(denominator)}; ${values}`)}">
+            ${renderHistoryGrid(buckets, denominator, direction, now, windowSeconds)}
+          </div></div>`;
+      }).join("");
       return `
-        <article class="history-interface-card">
+        <article class="history-interface-card" data-history-interface="${escapeHtml(String(iface.id ?? index))}">
           <div class="history-interface-meta">
             <span>${escapeHtml(iface.name || "Interface")}</span>
-            <strong>${escapeHtml(formatBps(historySampleValue(latest)))}</strong>
+            <div class="history-current"><strong>RX ${escapeHtml(formatBps(stale || iface.shared_port ? null : historySampleValue(latest, "in")))}</strong><strong>TX ${escapeHtml(formatBps(stale || iface.shared_port ? null : historySampleValue(latest, "out")))}</strong></div>
             <small>${escapeHtml(iface.if_alias || "no alias")} / ${escapeHtml(iface.admin_status || "n/a")} ${escapeHtml(iface.oper_status || "n/a")}</small>
+            <small>${escapeHtml(latestLabel)} / Quality: ${escapeHtml(quality)}</small>
+            <small>Window quality: ${escapeHtml(qualities.join(", ") || "no samples")}</small>
+            <small>Source: ${escapeHtml(source)} / Sample sources: ${escapeHtml(sampleSources.join(", ") || "no samples")}</small>
+            ${scope ? `<small class="history-traffic-warning">${escapeHtml(scope)}</small>` : ""}
+            ${note ? `<small>${escapeHtml(note)}</small>` : ""}
           </div>
-          <div class="history-pill-grid" aria-label="${escapeHtml(iface.name || "Interface")} last hour traffic">
-            ${renderHistoryGrid(samples, iface.if_high_speed)}
+          <div class="history-charts">
+            <p class="history-chart-caption">Last ${escapeHtml(historyDuration(windowSeconds))} / ${escapeHtml(historyDuration(windowSeconds / 18))} buckets / per-bucket peak (max), not mean</p>
+            <p class="history-chart-caption">Scale: 0 - ${escapeHtml(formatBps(denominator))} (${scale}; shared RX/TX)</p>
+            ${charts}
+            <div class="history-time-range"><span>${escapeHtml(historyTime(now - windowSeconds))}</span><span>${escapeHtml(historyTime(now))}</span></div>
+            <div class="history-legend"><span><i class="history-pill is-zero"></i>Measured zero</span><span><i class="history-pill is-gap"></i>Unknown / missing / stale</span><span><i class="history-pill is-active is-partial"></i>Partial bucket</span></div>
           </div>
         </article>
       `;
     })
     .join("");
+  updateHistoryList(list, html);
+  section.scrollTop = scrollTop;
 }
 
 function updateDeviceCarousel(dragOffset = 0) {
@@ -1967,7 +2209,7 @@ function renderDeviceDetail() {
               <span class="status-pill ${iface.oper_status === "up" ? "up" : iface.oper_status === "down" ? "down" : "neutral"}">oper ${iface.oper_status}</span>
               <span class="muted">${escapeHtml(formatInterfaceTraffic(iface, device)).replace(" / ", "<br>")}</span>
               <span class="muted">${escapeHtml(formatInterfaceVlans(iface)).replaceAll(" / ", "<br>")}</span>
-              <span class="muted">${iface.in_errors + iface.out_errors} errors<br>${iface.in_discards + iface.out_discards} discards</span>
+              <span class="muted">Error rate: ${escapeHtml(formatInterfaceRate(iface, "error"))}<br>Discard rate: ${escapeHtml(formatInterfaceRate(iface, "discard"))}</span>
               <span class="muted">${formatSpeed(iface.if_high_speed)}</span>
             </article>
           `
@@ -2542,6 +2784,16 @@ function getTopologyBounds(positions, ids, deviceMap, cardWidth, cardHeight) {
   );
 }
 
+function getTopologyExtent(bounds, baseWidth, baseHeight, margin = 240) {
+  const minX = Math.min(0, bounds.minX - margin);
+  const minY = Math.min(0, bounds.minY - margin);
+  return {
+    minX, minY,
+    width: Math.max(baseWidth, bounds.maxX + margin) - minX,
+    height: Math.max(baseHeight, bounds.maxY + margin) - minY
+  };
+}
+
 function computeShowcaseTopologyLayout(devices, links, width, height, cardWidth, cardHeight, options = {}) {
   const deviceMap = new Map(devices.map((device) => [device.id, device]));
   const validLinks = getValidTopologyLinks(devices, links);
@@ -2561,10 +2813,11 @@ function computeShowcaseTopologyLayout(devices, links, width, height, cardWidth,
     grid.items.forEach((item) => {
       positions[item.id] = { x: margin + item.x, y: margin + item.y };
     });
+    applySavedTopologyLayouts(positions, devices, ignoredSavedLayoutIds);
+    const bounds = getTopologyBounds(positions, sortedIds, deviceMap, cardWidth, cardHeight);
     return {
       positions,
-      width: Math.max(logicalWidthBase, margin + grid.width + margin),
-      height: Math.max(logicalHeightBase, margin + grid.height + margin)
+      ...getTopologyExtent(bounds, logicalWidthBase, logicalHeightBase, margin)
     };
   }
 
@@ -2695,27 +2948,21 @@ function computeShowcaseTopologyLayout(devices, links, width, height, cardWidth,
   }
 
   const allPositionedIds = devices.map((device) => device.id).filter((id) => positions[id]);
+  const computedIds = allPositionedIds.filter((id) => ignoredSavedLayoutIds.has(id) || !isSavedMapLayout(deviceMap.get(id)?.layout));
+  const computedBounds = getTopologyBounds(positions, computedIds, deviceMap, cardWidth, cardHeight);
+  const shiftX = Math.max(0, margin - computedBounds.minX);
+  const shiftY = Math.max(0, margin - computedBounds.minY);
+  // Normalize only generated positions; saved coordinates are absolute, even when negative.
+  computedIds.forEach((id) => {
+    positions[id].x += shiftX;
+    positions[id].y += shiftY;
+  });
   applySavedTopologyLayouts(positions, devices, ignoredSavedLayoutIds);
   const bounds = getTopologyBounds(positions, allPositionedIds, deviceMap, cardWidth, cardHeight);
-  if (bounds.minX < margin) {
-    const shift = margin - bounds.minX;
-    allPositionedIds.forEach((id) => {
-      positions[id].x += shift;
-    });
-    bounds.maxX += shift;
-  }
-  if (bounds.minY < margin) {
-    const shift = margin - bounds.minY;
-    allPositionedIds.forEach((id) => {
-      positions[id].y += shift;
-    });
-    bounds.maxY += shift;
-  }
 
   return {
     positions,
-    width: Math.max(logicalWidthBase, bounds.maxX + margin),
-    height: Math.max(logicalHeightBase, bounds.maxY + margin),
+    ...getTopologyExtent(bounds, logicalWidthBase, logicalHeightBase, margin),
     focus: positions[rootId]
       ? { x: positions[rootId].x + cardWidth / 2, y: positions[rootId].y + cardHeight / 2 }
       : rootCenter
@@ -2743,13 +2990,15 @@ function clampShowcasePan(pan = appState.topologyPan) {
   const zoom = appState.topologyZoom || 1;
   const logicalWidth = appState.topologyLogicalSize.width || stage.clientWidth || 1;
   const logicalHeight = appState.topologyLogicalSize.height || stage.clientHeight || 1;
+  const originX = (appState.topologyLogicalSize.minX || 0) * zoom;
+  const originY = (appState.topologyLogicalSize.minY || 0) * zoom;
   const scaledWidth = logicalWidth * zoom;
   const scaledHeight = logicalHeight * zoom;
   const slack = 180;
-  const minX = scaledWidth <= stage.clientWidth ? stage.clientWidth - scaledWidth - slack : stage.clientWidth - scaledWidth;
-  const minY = scaledHeight <= stage.clientHeight ? stage.clientHeight - scaledHeight - slack : stage.clientHeight - scaledHeight;
-  const maxX = scaledWidth <= stage.clientWidth ? slack : 0;
-  const maxY = scaledHeight <= stage.clientHeight ? slack : 0;
+  const minX = stage.clientWidth - scaledWidth - originX - (scaledWidth <= stage.clientWidth ? slack : 0);
+  const minY = stage.clientHeight - scaledHeight - originY - (scaledHeight <= stage.clientHeight ? slack : 0);
+  const maxX = -originX + (scaledWidth <= stage.clientWidth ? slack : 0);
+  const maxY = -originY + (scaledHeight <= stage.clientHeight ? slack : 0);
   return {
     x: clamp(pan.x, minX, maxX),
     y: clamp(pan.y, minY, maxY)
@@ -3143,17 +3392,22 @@ function renderShowcaseTopology({ resetLayout = false } = {}) {
   const affectedLayoutIds = structureChanged
     ? getAffectedTopologyLayoutIds(appState.topologyStructure, structure)
     : new Set();
-  const migrationLayoutIds = appState.topologyLayoutMigrationPending || resetLayout
+  if (!resetLayout) {
+    // Inventory and layout-version changes must not discard a saved placement.
+    devices.forEach((device) => {
+      if (isSavedMapLayout(device.layout)) affectedLayoutIds.delete(device.id);
+    });
+  }
+  const ignoredSavedLayoutIds = resetLayout
     ? new Set(devices.map((device) => device.id))
-    : new Set();
-  const ignoredSavedLayoutIds = new Set([...affectedLayoutIds, ...migrationLayoutIds]);
+    : affectedLayoutIds;
   let shouldCenterOnFocus = false;
 
   if (devices.length === 0) {
     svg.innerHTML = "";
     plane.style.width = "100%";
     plane.style.height = "100%";
-    appState.topologyLogicalSize = { width: Math.max(1, width), height: Math.max(1, height) };
+    appState.topologyLogicalSize = { minX: 0, minY: 0, width: Math.max(1, width), height: Math.max(1, height) };
     appState.topologyLayoutSignature = signature;
     appState.topologyStructure = structure;
     appState.topologyPositions = {};
@@ -3195,14 +3449,17 @@ function renderShowcaseTopology({ resetLayout = false } = {}) {
     });
   }
 
-  appState.topologyLogicalSize = { width: layout.width, height: layout.height };
-  plane.style.width = `${layout.width}px`;
-  plane.style.height = `${layout.height}px`;
-  nodes.style.width = `${layout.width}px`;
-  nodes.style.height = `${layout.height}px`;
+  const bounds = getTopologyBounds(appState.topologyPositions, devices.map((device) => device.id),
+    new Map(devices.map((device) => [device.id, device])), cardWidth, cardHeight);
+  const extent = getTopologyExtent(bounds, layout.width + layout.minX, layout.height + layout.minY);
+  appState.topologyLogicalSize = extent;
+  plane.style.width = `${extent.width}px`;
+  plane.style.height = `${extent.height}px`;
+  nodes.style.width = `${extent.width}px`;
+  nodes.style.height = `${extent.height}px`;
   if (!appState.topologyZoomUserSet) {
-    setShowcaseZoom(fitShowcaseZoom(layout.width, layout.height, width, height), false);
-    if (shouldCenterOnFocus) centerShowcaseOn({ x: layout.width / 2, y: layout.height / 2 });
+    setShowcaseZoom(fitShowcaseZoom(extent.width, extent.height, width, height), false);
+    if (shouldCenterOnFocus) centerShowcaseOn({ x: extent.minX + extent.width / 2, y: extent.minY + extent.height / 2 });
   } else {
     applyShowcaseZoom();
   }
@@ -3421,18 +3678,35 @@ function renderAlerts() {
   bindAlertActionButtons(target);
 }
 
+function rateThresholds() {
+  const thresholds = appState.snapshot.settings?.thresholds;
+  if (!thresholds || !("interface_error_rate" in thresholds || "interface_discard_rate" in thresholds)) return [];
+  return [
+    { label: "Interface error rate", value: formatRate(thresholds.interface_error_rate, "errors") },
+    { label: "Interface discard rate", value: formatRate(thresholds.interface_discard_rate, "discards") }
+  ];
+}
+
+function renderAlertRateThresholds() {
+  const rows = rateThresholds();
+  return rows.length ? `<p class="dashboard-alert-thresholds">${rows.map((row) => `${escapeHtml(row.label)} threshold: ${escapeHtml(row.value)}`).join(" / ")}</p>` : "";
+}
+
 function renderSettings() {
   const polling = appState.snapshot.settings.polling || {};
   const security = appState.snapshot.settings.security || {};
   const pollingSettings = document.getElementById("pollingSettings");
   const securitySettings = document.getElementById("securitySettings");
+  const thresholdSettings = document.getElementById("thresholdSettings");
+  const thresholdRows = rateThresholds().map((row) => `<div><dt>${escapeHtml(row.label)}</dt><dd>${escapeHtml(row.value)}</dd></div>`).join("");
   const metricCatalog = document.getElementById("metricCatalog");
   const liveModeBadge = document.getElementById("liveModeBadge");
   if (pollingSettings) {
     pollingSettings.innerHTML = Object.entries(polling)
       .map(([key, value]) => `<div><dt>${key.replaceAll("_", " ")}</dt><dd>${value}</dd></div>`)
-      .join("");
+      .join("") + (thresholdSettings ? "" : thresholdRows);
   }
+  if (thresholdSettings) thresholdSettings.innerHTML = thresholdRows;
   if (securitySettings) {
     securitySettings.innerHTML = Object.entries(security)
       .map(([key, value]) => `<div><dt>${key.replaceAll("_", " ")}</dt><dd>${value}</dd></div>`)
@@ -3641,17 +3915,8 @@ async function submitPresentationSmc(event) {
 }
 
 function startSnapshotRefresh() {
-  if (appState.snapshotRefreshTimer) {
-    window.clearInterval(appState.snapshotRefreshTimer);
-  }
-  appState.snapshotRefreshTimer = window.setInterval(async () => {
-    try {
-      await loadSnapshot();
-    } catch (error) {
-      const streamState = document.getElementById("eventStreamState");
-      if (streamState) streamState.textContent = `Refresh failed: ${error.message}`;
-    }
-  }, 10000);
+  if (appState.snapshotRefreshTimer !== null) return;
+  appState.snapshotRefreshTimer = window.setInterval(() => loadSnapshot().catch(() => {}), 10000);
 }
 
 function syncSeedVersionFields() {
@@ -3794,24 +4059,59 @@ function bindEvents() {
   });
 }
 
+function setEventConnectionState(text) {
+  const streamState = document.getElementById("eventStreamState");
+  if (streamState) streamState.textContent = `WebSocket ${text} (connection only)`;
+  renderKpis();
+  renderPresentationDashboard();
+}
+
+function scheduleEventReconnect(socket) {
+  if (socket && appState.eventSocket !== socket) return;
+  appState.eventSocket = null;
+  if (socket && socket.readyState < 2) socket.close();
+  if (appState.eventReconnectTimer !== null) return;
+  setEventConnectionState("disconnected; reconnecting");
+  const delay = Math.min(30000, 1000 * 2 ** Math.min(appState.eventReconnectAttempt, 5));
+  appState.eventReconnectAttempt += 1;
+  appState.eventReconnectTimer = window.setTimeout(() => {
+    appState.eventReconnectTimer = null;
+    connectEvents();
+  }, delay);
+}
+
 function connectEvents() {
+  if (appState.eventSocket || appState.eventReconnectTimer !== null) return;
   const protocol = window.location.protocol === "https:" ? "wss" : "ws";
-  const socket = new WebSocket(`${protocol}://${window.location.host}/ws/events`);
+  let socket;
+  try {
+    socket = new WebSocket(`${protocol}://${window.location.host}/ws/events`);
+  } catch {
+    scheduleEventReconnect(null);
+    return;
+  }
+  appState.eventSocket = socket;
+  setEventConnectionState("connecting");
   socket.addEventListener("open", () => {
-    const streamState = document.getElementById("eventStreamState");
-    if (streamState) streamState.textContent = "WebSocket connected";
-    renderKpis();
-    renderPresentationDashboard();
+    if (appState.eventSocket !== socket) return;
+    appState.eventReconnectAttempt = 0;
+    setEventConnectionState("connected");
+    loadSnapshot().catch(() => {});
+    refreshDeviceHistory();
   });
-  socket.addEventListener("message", async () => {
-    await loadSnapshot();
+  socket.addEventListener("message", () => {
+    if (appState.eventSocket !== socket) return;
+    loadSnapshot().catch(() => {});
+    refreshDeviceHistory();
   });
-  socket.addEventListener("close", () => {
-    const streamState = document.getElementById("eventStreamState");
-    if (streamState) streamState.textContent = "WebSocket closed";
-    renderKpis();
-    renderPresentationDashboard();
-  });
+  socket.addEventListener("close", () => scheduleEventReconnect(socket));
+  socket.addEventListener("error", () => scheduleEventReconnect(socket));
+}
+
+function startLiveUpdates() {
+  startSnapshotRefresh();
+  connectEvents();
+  return loadSnapshot();
 }
 
 selectPatternBreakImage();
@@ -3819,20 +4119,4 @@ letterizeLandingTitle();
 bindEvents();
 startParticleOrb();
 updatePresentationProgress();
-loadSnapshot().then(() => {
-  connectEvents();
-  startSnapshotRefresh();
-  const view = window.location.hash.replace("#", "");
-  if (view === "history") {
-    switchView("history", "auto");
-  } else if (viewMeta[view]) {
-    switchView(view, "auto");
-  } else {
-    enterPresentationMode("home", "auto");
-  }
-}).catch((error) => {
-  const backendState = document.getElementById("backendState");
-  const streamState = document.getElementById("eventStreamState");
-  if (backendState) backendState.textContent = "Backend unavailable";
-  if (streamState) streamState.textContent = error.message;
-});
+startLiveUpdates().catch(() => {});

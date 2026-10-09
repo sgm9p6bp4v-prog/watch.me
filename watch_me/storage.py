@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import os
 import time
+import math
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -22,11 +24,13 @@ from sqlalchemy import (
     delete,
     event,
     select,
+    update,
 )
 from sqlalchemy.engine import Engine
 from sqlalchemy.sql import func
 
 from .security import CredentialCipher, sanitize_seed_credential
+from .persistence_merge import ConcurrentStateError, merge_snapshot
 
 
 metadata = MetaData()
@@ -211,6 +215,15 @@ interface_samples = Table(
     Column("out_bps", Float, nullable=True),
 )
 
+interface_sample_details = Table(
+    "interface_sample_details",
+    metadata,
+    Column("device_id", String(200), primary_key=True),
+    Column("interface_id", String(240), primary_key=True),
+    Column("ts", Float, primary_key=True),
+    Column("payload", JSON, nullable=False),
+)
+
 metric_samples = Table(
     "metric_samples",
     metadata,
@@ -299,7 +312,7 @@ class DatabaseStore:
             row = conn.execute(select(app_state.c.payload).where(app_state.c.key == "snapshot")).first()
             credential_rows = conn.execute(select(seed_credentials)).mappings().all()
             poll_run_rows = conn.execute(
-                select(poll_runs).order_by(poll_runs.c.updated_at.desc()).limit(100)
+                select(poll_runs).order_by(poll_runs.c.updated_at.desc()).limit(3000)
             ).mappings().all()
             poller_row = conn.execute(
                 select(poller_runtime).where(poller_runtime.c.key == "external")
@@ -349,19 +362,19 @@ class DatabaseStore:
             payload.pop("interface_history", None)
         return payload
 
-    def load_interface_history(self, seconds: int = 3600) -> dict[str, list[dict[str, Any]]]:
+    def load_interface_history(self, seconds: int = 3600, device_id: str | None = None) -> dict[str, list[dict[str, Any]]]:
         cutoff = time.time() - seconds
+        def history_query(table):
+            query = select(table).where(table.c.ts >= cutoff)
+            if device_id is not None:
+                query = query.where(table.c.device_id == device_id)
+            return query.order_by(table.c.ts)
+
         with self.engine.begin() as conn:
-            sample_rows = conn.execute(
-                select(interface_samples)
-                .where(interface_samples.c.ts >= cutoff)
-                .order_by(interface_samples.c.ts)
-            ).mappings().all()
-            metric_rows = conn.execute(
-                select(metric_samples)
-                .where(metric_samples.c.ts >= cutoff)
-                .order_by(metric_samples.c.ts)
-            ).mappings().all()
+            sample_rows = conn.execute(history_query(interface_samples)).mappings().all()
+            metric_rows = conn.execute(history_query(metric_samples)).mappings().all()
+            detail_rows = conn.execute(history_query(interface_sample_details)).mappings().all()
+        details = {(str(row["device_id"]), str(row["interface_id"]), float(row["ts"])): row["payload"] for row in detail_rows}
 
         metrics_by_sample: dict[tuple[str, str, float], list[dict[str, Any]]] = {}
         for row in metric_rows:
@@ -380,10 +393,11 @@ class DatabaseStore:
             out_bps = row["out_bps"]
             history.setdefault(key, []).append(
                 {
+                    **details.get((device_id, interface_id, ts), {}),
                     "ts": ts,
                     "in_bps": in_bps,
                     "out_bps": out_bps,
-                    "quality": "missing" if in_bps is None and out_bps is None else "ok",
+                    "quality": details.get((device_id, interface_id, ts), {}).get("quality", "missing" if in_bps is None and out_bps is None else "unverified"),
                     "metrics": metrics_by_sample.get((device_id, interface_id, ts), []),
                 }
             )
@@ -397,7 +411,7 @@ class DatabaseStore:
             conn.execute(delete(poll_runs).where(poll_runs.c.id == str(run["id"])))
             conn.execute(poll_runs.insert().values(**_poll_run_row(run, now)))
             stale_ids = conn.execute(
-                select(poll_runs.c.id).order_by(poll_runs.c.updated_at.desc()).offset(100)
+                select(poll_runs.c.id).order_by(poll_runs.c.updated_at.desc()).offset(3000)
             ).scalars().all()
             if stale_ids:
                 conn.execute(delete(poll_runs).where(poll_runs.c.id.in_(stale_ids)))
@@ -423,31 +437,48 @@ class DatabaseStore:
                 )
             )
 
-    def save_payload(self, payload: dict[str, Any]) -> None:
+    def save_payload(self, payload: dict[str, Any], base_payload: dict[str, Any] | None = None) -> dict[str, Any]:
         now = datetime.now(timezone.utc)
         with self.engine.begin() as conn:
-            self._replace_full_payload(conn, payload, now)
+            if self.database_url.startswith("sqlite"):
+                # Acquire the writer lock before reading the state to merge.
+                conn.exec_driver_sql("BEGIN IMMEDIATE")
+            row = conn.execute(select(app_state.c.payload).where(app_state.c.key == "snapshot").with_for_update()).first()
+            current = deepcopy(row[0]) if row and isinstance(row[0], dict) else None
+            if current is not None:
+                credentials = conn.execute(select(seed_credentials)).mappings().all()
+                current["seed_credentials"] = self._load_seed_credentials(credentials)
+            independent = {"interface_history", "poll_runs"}
+            if base_payload is not None and current is not None:
+                if int(base_payload.get("inventory_generation", 0)) != int(current.get("inventory_generation", 0)) and payload.get("interface_history", {}) != base_payload.get("interface_history", {}):
+                    raise ConcurrentStateError("Inventory was cleared before these measurements could be saved")
+                merged = merge_snapshot(
+                    {key: value for key, value in base_payload.items() if key not in independent},
+                    {key: value for key, value in payload.items() if key not in independent},
+                    {key: value for key, value in current.items() if key not in independent},
+                )
+            else:
+                merged = deepcopy(payload)
+            merged["events"] = merged.get("events", [])[:1000]
+            merged["interface_history"] = payload.get("interface_history", {})
+            merged["poll_runs"] = payload.get("poll_runs", [])
+            if current and int(current.get("inventory_generation", 0)) != int(merged.get("inventory_generation", 0)):
+                for table in (interface_samples, interface_sample_details, metric_samples):
+                    conn.execute(delete(table))
+            history_to_append = merged["interface_history"]
+            if base_payload is not None:
+                old_history = base_payload.get("interface_history", {})
+                delta = {}
+                for key, samples in history_to_append.items():
+                    known = {old.get("ts") for old in old_history.get(key, [])}
+                    delta[key] = [sample for sample in samples if sample.get("ts") not in known]
+                history_to_append = delta
+            self._replace_full_payload(conn, {**merged, "interface_history": history_to_append}, now)
+        return merged
 
     def _replace_full_payload(self, conn: Any, payload: dict[str, Any], now: datetime) -> None:
         storage_payload = self._sanitized_payload(payload)
-        conn.execute(delete(app_state))
-        conn.execute(app_state.insert().values(key="snapshot", payload=storage_payload, updated_at=now))
-
-        for table in (
-            topology_layouts,
-            device_labels,
-            mac_labels,
-            events,
-            alerts,
-            seed_credentials,
-            smc_sources,
-            seeds,
-            topology_evidence,
-            links,
-            interfaces,
-            devices,
-        ):
-            conn.execute(delete(table))
+        self._sync_rows(conn, app_state, [{"key": "snapshot", "payload": storage_payload, "updated_at": now}])
 
         device_rows = []
         interface_rows = []
@@ -502,12 +533,9 @@ class DatabaseStore:
                     }
                 )
 
-        if device_rows:
-            conn.execute(devices.insert(), device_rows)
-        if interface_rows:
-            conn.execute(interfaces.insert(), interface_rows)
-        if layout_rows:
-            conn.execute(topology_layouts.insert(), layout_rows)
+        self._sync_rows(conn, devices, device_rows)
+        self._sync_rows(conn, interfaces, interface_rows)
+        self._sync_rows(conn, topology_layouts, layout_rows)
 
         link_rows = []
         for link in payload.get("links", []):
@@ -528,12 +556,13 @@ class DatabaseStore:
                     "updated_at": now,
                 }
             )
-        if link_rows:
-            conn.execute(links.insert(), link_rows)
+        changed_links = self._sync_rows(conn, links, link_rows)
 
         evidence_rows = []
         for link in payload.get("links", []):
             if not isinstance(link, dict) or not link.get("id"):
+                continue
+            if str(link["id"]) not in changed_links:
                 continue
             for evidence in link.get("evidence_sources", []) or []:
                 if not isinstance(evidence, dict):
@@ -549,6 +578,8 @@ class DatabaseStore:
                         "payload": evidence,
                     }
                 )
+        if changed_links:
+            conn.execute(delete(topology_evidence).where(topology_evidence.c.link_id.in_(changed_links)))
         if evidence_rows:
             conn.execute(topology_evidence.insert(), evidence_rows)
 
@@ -570,8 +601,7 @@ class DatabaseStore:
                     "updated_at": now,
                 }
             )
-        if seed_rows:
-            conn.execute(seeds.insert(), seed_rows)
+        self._sync_rows(conn, seeds, seed_rows)
 
         smc_source_rows = []
         for source in payload.get("smc_sources", []):
@@ -591,14 +621,15 @@ class DatabaseStore:
                     "updated_at": now,
                 }
             )
-        if smc_source_rows:
-            conn.execute(smc_sources.insert(), smc_source_rows)
+        self._sync_rows(conn, smc_sources, smc_source_rows)
 
         credential_rows = []
+        existing_credentials = {row["key"]: row for row in conn.execute(select(seed_credentials)).mappings()}
         for credential in payload.get("seed_credentials", []):
             if not isinstance(credential, dict) or not credential.get("key"):
                 continue
-            encrypted_payload = self.credential_cipher.encrypt_record(credential)
+            previous = existing_credentials.get(str(credential["key"]))
+            encrypted_payload = previous["payload"] if previous and self.credential_cipher.decrypt_record(previous["payload"]) == credential else self.credential_cipher.encrypt_record(credential)
             credential_rows.append(
                 {
                     "key": str(credential["key"]),
@@ -611,8 +642,7 @@ class DatabaseStore:
                     "updated_at": now,
                 }
             )
-        if credential_rows:
-            conn.execute(seed_credentials.insert(), credential_rows)
+        self._sync_rows(conn, seed_credentials, credential_rows)
 
         alert_rows = []
         for alert in payload.get("alerts", []):
@@ -631,8 +661,7 @@ class DatabaseStore:
                     "updated_at": now,
                 }
             )
-        if alert_rows:
-            conn.execute(alerts.insert(), alert_rows)
+        self._sync_rows(conn, alerts, alert_rows)
 
         event_rows = []
         for index, event in enumerate(payload.get("events", [])):
@@ -648,8 +677,7 @@ class DatabaseStore:
                     "updated_at": now,
                 }
             )
-        if event_rows:
-            conn.execute(events.insert(), event_rows)
+        self._sync_rows(conn, events, event_rows)
 
         mac_label_rows = []
         for mac, label in payload.get("mac_labels", {}).items():
@@ -664,8 +692,7 @@ class DatabaseStore:
                     "updated_at": now,
                 }
             )
-        if mac_label_rows:
-            conn.execute(mac_labels.insert(), mac_label_rows)
+        self._sync_rows(conn, mac_labels, mac_label_rows)
 
         device_label_rows = []
         for device_id, label in payload.get("device_labels", {}).items():
@@ -680,8 +707,7 @@ class DatabaseStore:
                     "updated_at": now,
                 }
             )
-        if device_label_rows:
-            conn.execute(device_labels.insert(), device_label_rows)
+        self._sync_rows(conn, device_labels, device_label_rows)
 
         poll_run_rows = []
         for run in payload.get("poll_runs", []):
@@ -694,67 +720,100 @@ class DatabaseStore:
 
         self._append_latest_history(conn, payload)
 
+    def _sync_rows(self, conn: Any, table: Table, rows: list[dict[str, Any]]) -> set[str]:
+        key = next(iter(table.primary_key.columns)).name
+        existing = {str(row[key]): dict(row) for row in conn.execute(select(table)).mappings()}
+        wanted = {str(row[key]): row for row in rows}
+        removed = set(existing) - set(wanted)
+        if removed:
+            conn.execute(delete(table).where(table.c[key].in_(removed)))
+        changed = set(removed)
+        for identity, row in wanted.items():
+            previous = existing.get(identity)
+            if previous is not None and all(previous.get(field) == value for field, value in row.items() if field != "updated_at"):
+                continue
+            changed.add(identity)
+            if previous is None:
+                conn.execute(table.insert(), row)
+            else:
+                conn.execute(update(table).where(table.c[key] == row[key]).values(**row))
+        return changed
+
     def _append_latest_history(self, conn: Any, payload: dict[str, Any]) -> None:
-        cutoff = time.time() - 3600
+        retention = int(payload.get("settings", {}).get("metrics", {}).get("retention_seconds") or 3600)
+        cutoff = time.time() - max(300, min(retention, 31_536_000))
         conn.execute(delete(interface_samples).where(interface_samples.c.ts < cutoff))
+        conn.execute(delete(interface_sample_details).where(interface_sample_details.c.ts < cutoff))
         conn.execute(delete(metric_samples).where(metric_samples.c.ts < cutoff))
-        latest_interface_ts = _nullable_float(conn.execute(select(func.max(interface_samples.c.ts))).scalar()) or 0
-        latest_metric_ts = _nullable_float(conn.execute(select(func.max(metric_samples.c.ts))).scalar()) or 0
+        timestamps = sorted({_nullable_float(sample.get("ts")) for samples in payload.get("interface_history", {}).values() for sample in samples
+                             if isinstance(sample, dict) and _nullable_float(sample.get("ts")) is not None})
+        stored, stored_metrics = set(), set()
+        for offset in range(0, len(timestamps), 500):
+            batch = timestamps[offset:offset + 500]
+            stored.update(conn.execute(select(interface_samples.c.device_id, interface_samples.c.interface_id, interface_samples.c.ts)
+                                       .where(interface_samples.c.ts.in_(batch))).all())
+            stored_metrics.update(conn.execute(select(metric_samples.c.device_id, metric_samples.c.interface_id, metric_samples.c.ts, metric_samples.c.metric_name)
+                                               .where(metric_samples.c.ts.in_(batch))).all())
         sample_rows = []
         metric_sample_rows = []
+        detail_rows = []
         for key, samples in payload.get("interface_history", {}).items():
             if not isinstance(samples, list) or not samples:
                 continue
             device_id, interface_id = _split_history_key(key)
-            sample = samples[-1]
-            if not isinstance(sample, dict):
-                continue
-            ts = _nullable_float(sample.get("ts"))
-            if ts is None:
-                continue
-            if ts > latest_interface_ts:
-                sample_rows.append(
-                    {
-                        "device_id": device_id,
-                        "interface_id": interface_id,
-                        "ts": ts,
-                        "in_bps": _nullable_float(sample.get("in_bps")),
-                        "out_bps": _nullable_float(sample.get("out_bps")),
-                    }
-                )
-            if ts <= latest_metric_ts:
-                continue
-            for metric in sample.get("metrics", []) or []:
-                if not isinstance(metric, dict) or not metric.get("metric"):
+            for sample in samples:
+                if not isinstance(sample, dict):
                     continue
-                labels = metric.get("labels") if isinstance(metric.get("labels"), dict) else {}
-                value_float = _nullable_float(metric.get("value_float"))
-                value_text = _nullable_string(metric.get("value_text"))
-                if value_float is None and value_text is None:
+                ts = _nullable_float(sample.get("ts"))
+                if ts is None or ts < cutoff or ts > time.time() + 60:
                     continue
-                metric_sample_rows.append(
-                    {
-                        "metric_name": str(metric["metric"]),
-                        "target_type": str(metric.get("target_type") or "unknown"),
+                identity = (device_id, interface_id, ts)
+                if identity not in stored:
+                    stored.add(identity)
+                    sample_rows.append({"device_id": device_id, "interface_id": interface_id, "ts": ts,
+                                        "in_bps": _nullable_float(sample.get("in_bps")), "out_bps": _nullable_float(sample.get("out_bps"))})
+                    detail_rows.append({"device_id": device_id, "interface_id": interface_id, "ts": ts,
+                                        "payload": {field: value for field, value in sample.items() if field != "metrics"}})
+                for metric in sample.get("metrics", []) or []:
+                    if not isinstance(metric, dict) or not metric.get("metric"):
+                        continue
+                    metric_identity = (*identity, str(metric["metric"]))
+                    if metric_identity in stored_metrics:
+                        continue
+                    labels = metric.get("labels") if isinstance(metric.get("labels"), dict) else {}
+                    value_float = _nullable_float(metric.get("value_float"))
+                    value_text = _nullable_string(metric.get("value_text"))
+                    if value_float is None and value_text is None:
+                        continue
+                    stored_metrics.add(metric_identity)
+                    metric_sample_rows.append({
+                        "metric_name": str(metric["metric"]), "target_type": str(metric.get("target_type") or "unknown"),
                         "target_id": str(metric.get("target_id") or labels.get("interface_id") or interface_id),
-                        "device_id": str(labels.get("device_id") or device_id or ""),
-                        "interface_id": str(labels.get("interface_id") or interface_id or ""),
-                        "ts": ts,
-                        "value_float": value_float,
-                        "value_text": value_text,
-                        "quality": str(metric.get("quality") or "ok"),
-                        "labels": labels,
-                        "payload": metric,
-                    }
-                )
+                        "device_id": device_id, "interface_id": interface_id, "ts": ts,
+                        "value_float": value_float, "value_text": value_text, "quality": str(metric.get("quality") or "ok"),
+                        "labels": labels, "payload": metric,
+                    })
         if sample_rows:
             conn.execute(interface_samples.insert(), sample_rows)
         if metric_sample_rows:
             conn.execute(metric_samples.insert(), metric_sample_rows)
+        if detail_rows:
+            conn.execute(interface_sample_details.insert(), detail_rows)
+
+    def latest_sample_timestamps(self) -> dict[str, float]:
+        return {key: value["ts"] for key, value in self.interface_sample_stats().items()}
+
+    def interface_sample_stats(self) -> dict[str, dict[str, Any]]:
+        with self.engine.begin() as conn:
+            rows = conn.execute(select(interface_samples.c.device_id, interface_samples.c.interface_id, func.max(interface_samples.c.ts), func.count())
+                                .group_by(interface_samples.c.device_id, interface_samples.c.interface_id))
+            return {f"{device_id}::{interface_id}": {"ts": float(ts), "count": int(count)}
+                    for device_id, interface_id, ts, count in rows if ts is not None}
 
     def _sanitized_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
         sanitized = dict(payload)
         sanitized.pop("interface_history", None)
+        sanitized.pop("poll_runs", None)
         sanitized["seed_credentials"] = [
             sanitize_seed_credential(credential)
             for credential in payload.get("seed_credentials", [])
@@ -788,7 +847,8 @@ def _nullable_float(value: Any) -> float | None:
     if value is None:
         return None
     try:
-        return float(value)
+        parsed = float(value)
+        return parsed if math.isfinite(parsed) else None
     except (TypeError, ValueError):
         return None
 

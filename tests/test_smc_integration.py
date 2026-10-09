@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+import time
 
 from watch_me import polling, snmp_live
 from watch_me.smc import SmcSourceConfig, discover_smc
@@ -202,8 +203,9 @@ def test_deferred_persistence_collapses_repeated_writes():
     writes = []
 
     class RecordingStore:
-        def save_payload(self, payload):
+        def save_payload(self, payload, base_payload=None):
             writes.append(payload)
+            return payload
 
     state.store = RecordingStore()
     with state.deferred_persistence():
@@ -411,6 +413,7 @@ def test_database_history_is_incremental_and_not_embedded_in_snapshot(tmp_path, 
                     "oper_status": "up",
                     "in_bps": 100,
                     "out_bps": 200,
+                    "sampled_at": time.time(),
                 }
             ],
         }

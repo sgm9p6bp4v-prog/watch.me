@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from pathlib import Path
+import math
 from typing import Any
 
 import yaml
@@ -95,6 +96,10 @@ def build_interface_metric_samples(
             continue
         sample = normalize_metric_sample(definition, values[name], labels, ts)
         if sample:
+            sample["source"] = interface.get("traffic_source") or interface.get("measurement_source") or "unknown"
+            sample["shared_port"] = bool(interface.get("shared_port"))
+            if definition.get("value_type") != "state":
+                sample["quality"] = interface.get("measurement_quality") or "unverified"
             samples.append(sample)
     return samples
 
@@ -183,6 +188,7 @@ def _nullable_float(value: Any) -> float | None:
     if value is None:
         return None
     try:
-        return float(value)
+        parsed = float(value)
+        return parsed if math.isfinite(parsed) else None
     except (TypeError, ValueError):
         return None

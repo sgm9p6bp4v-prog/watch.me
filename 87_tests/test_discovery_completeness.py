@@ -458,7 +458,10 @@ def test_failure_counters_are_per_seed_and_success_does_not_reset_other_seed():
     state.seeds.append({"key": other["seed_key"], "status": "up"})
     state.mark_live_poll_failed("timeout", "192.0.2.1:161")
     state.mark_live_poll_failed("timeout", other["seed_key"])
-    state.import_live_metrics({"interfaces": []}, other["seed_key"])
+    with pytest.raises(ValueError, match="no usable"):
+        state.import_live_metrics({"interfaces": []}, other["seed_key"])
+    assert state.seeds[1]["consecutive_failures"] == 1
+    state.import_live_metrics({"interfaces": [{"if_index": "1", "in_octets": 1234, "oper_status": "up"}]}, other["seed_key"])
     state.mark_live_poll_failed("timeout", "192.0.2.1:161")
     assert state.seeds[0]["consecutive_failures"] == 2
     assert state.seeds[0]["status"] == "unknown"

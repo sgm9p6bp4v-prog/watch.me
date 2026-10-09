@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import signal
 import sys
+import time
 from typing import Iterator, TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -77,9 +78,20 @@ class PollerSupervisor:
         self._task = asyncio.create_task(self._supervise(), name="watch.me poller supervisor")
 
     async def _ensure_running(self) -> None:
+        self.state.reload()
         if self._process is not None:
             if self._process.returncode is None:
-                return
+                runs = getattr(self.state, "poll_runs", [])
+                run = runs[0] if runs else {}
+                try:
+                    deadline = self.state._poll_deadline_seconds(run.get("source"))
+                    overdue = run.get("status") == "running" and time.time() - float(run.get("started_at_ts") or time.time()) > deadline + 20
+                except (TypeError, ValueError):
+                    overdue = False
+                if not overdue:
+                    return
+                logger.error("Managed poller pid=%s exceeded its progress deadline; restarting", self._process.pid)
+                await self._stop_process(self._process)
             logger.warning("Poller exited with code %s; checking for a replacement", self._process.returncode)
             self._process = None
 
@@ -122,6 +134,9 @@ class PollerSupervisor:
             self._task = None
         process = self._process
         self._process = None
+        await self._stop_process(process)
+
+    async def _stop_process(self, process: asyncio.subprocess.Process | None) -> None:
         if process is None or process.returncode is not None:
             return
         try:

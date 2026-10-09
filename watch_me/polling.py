@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
+import time
 from typing import Any, Awaitable, Callable
 
+from .persistence_merge import ConcurrentStateError
 from .smc import SmcSourceConfig, discover_smc, smc_config_from_record
 from .snmp_live import SnmpSeedConfig, discover_seed, discover_seed_metrics
 from .state import WatchMeState
@@ -10,6 +13,10 @@ from .state import WatchMeState
 PublishCallback = Callable[[dict[str, Any]], Awaitable[None]]
 SOURCE_DISCOVERY_CONCURRENCY = 4
 METRIC_POLL_CONCURRENCY = 4
+METRIC_SOURCE_TIMEOUT_SECONDS = 35.0
+INVENTORY_SOURCE_TIMEOUT_SECONDS = 120.0
+SMC_SOURCE_TIMEOUT_SECONDS = 30.0
+SOURCE_APPLY_RETRIES = 2
 
 
 def seed_key(config: SnmpSeedConfig) -> str:
@@ -93,218 +100,253 @@ def load_smc_configs(state: WatchMeState) -> dict[str, SmcSourceConfig]:
     return loaded
 
 
-async def poll_live_seeds(
-    state: WatchMeState,
-    source: str,
-    seed_configs: dict[str, SnmpSeedConfig] | None = None,
-    publish: PublishCallback | None = None,
-) -> dict[str, Any]:
-    state.reload()
-    configs = seed_configs if seed_configs is not None else load_seed_configs(state)
-    if seed_configs is not None and not configs and state.seed_credentials:
-        configs = load_seed_configs(state, seed_configs)
-    smc_configs = load_smc_configs(state)
+def _poll_configs(state: WatchMeState, cache: dict | None) -> tuple[dict, bool]:
+    persisted = getattr(state, "store", None) is not None or getattr(state, "persistence_path", None) is not None
+    if persisted or state.seed_credentials or cache is None:
+        return load_seed_configs(state, cache), False
+    # Explicit configurations are still useful for unpersisted, in-memory callers.
+    return dict(cache), True
 
-    run_id = state.start_poll_run(source, seed_count=len(configs) + len(smc_configs))
-    if not configs and not smc_configs:
+
+def _source_is_current(state: WatchMeState, item: dict, generation: int, cache: dict | None) -> bool:
+    if getattr(state, "inventory_generation", 0) != generation:
+        return False
+    key = item["key"]
+    if item["kind"] == "smc":
+        return load_smc_configs(state).get(key) == item["config"]
+    if item["guard"] == "credentials":
+        return load_seed_configs(state).get(key) == item["config"]
+    if item["guard"] == "seed":
+        return any(seed.get("key") == key for seed in state.seeds)
+    return cache is not None and cache.get(key) == item["config"]
+
+
+def _apply_source(
+    state: WatchMeState, item: dict, generation: int, cache: dict | None, operation: Callable,
+) -> dict | None:
+    for attempt in range(SOURCE_APPLY_RETRIES + 1):
+        state.reload()
+        if not _source_is_current(state, item, generation, cache):
+            return None
+        counters_before = deepcopy(getattr(state, "live_counters", {}))
         try:
-            result = state.run_poll()
-            if publish:
-                await publish({"type": "poll.skipped", "event": result["event"]})
-            state.reload()
-            state.finish_poll_run(run_id, "skipped", successes=0, failures=0)
+            with state.deferred_persistence():
+                result = operation()
             return result
-        except Exception as exc:
-            state.reload()
-            state.finish_poll_run(run_id, "failed", successes=0, failures=0, error=str(exc))
-            raise
+        except ConcurrentStateError:
+            # Undo transient rate/history caches before reapplying the same observation.
+            state.reload(include_history=True)
+            if hasattr(state, "live_counters"):
+                state.live_counters = counters_before if getattr(state, "inventory_generation", 0) == generation else {}
+            if attempt == SOURCE_APPLY_RETRIES:
+                raise
+    return None
 
-    successes = 0
-    failures = 0
-    incomplete_topologies = 0
-    last_result: dict[str, Any] | None = None
-    try:
-        semaphore = asyncio.Semaphore(SOURCE_DISCOVERY_CONCURRENCY)
 
-        async def discover_snmp(key: str, config: SnmpSeedConfig) -> dict[str, Any]:
-            async with semaphore:
-                try:
-                    known_macs = set(state.mac_labels)
-                    known_macs.update(
-                        str(device.get("mac")) for device in state.devices
-                        if device.get("device_type") == "endpoint" and device.get("mac")
-                    )
-                    discovery = await discover_seed(config, labeled_macs=known_macs)
-                    return {"kind": "snmp", "key": key, "config": config, "discovery": discovery}
-                except Exception as exc:
-                    return {"kind": "snmp", "key": key, "config": config, "error": exc}
+def _finish_run(
+    state: WatchMeState, run_id: str, status: str, successes: int, failures: int, error: str = "",
+) -> None:
+    for attempt in range(SOURCE_APPLY_RETRIES + 1):
+        state.reload()
+        try:
+            with state.deferred_persistence():
+                state.finish_poll_run(run_id, status, successes=successes, failures=failures, error=error)
+            return
+        except ConcurrentStateError:
+            if attempt == SOURCE_APPLY_RETRIES:
+                raise
 
-        async def discover_smc_source(key: str, config: SmcSourceConfig) -> dict[str, Any]:
-            async with semaphore:
-                try:
-                    discovery = await discover_smc(config)
-                    return {"kind": "smc", "key": key, "config": config, "discovery": discovery}
-                except Exception as exc:
-                    return {"kind": "smc", "key": key, "config": config, "error": exc}
 
-        discoveries = await asyncio.gather(
-            *(discover_snmp(key, config) for key, config in list(configs.items())),
-            *(discover_smc_source(key, config) for key, config in list(smc_configs.items())),
+def _has_inventory_measurement(discovery: dict, result: dict) -> bool:
+    if result.get("metrics_valid") is False:
+        return False
+    if "device" in discovery:
+        return any(
+            isinstance(interface.get(field), int) and not isinstance(interface.get(field), bool)
+            and interface[field] >= 0 and interface.get("metrics_valid") is not False
+            for interface in discovery["device"].get("interfaces", [])
+            for field in ("in_octets", "out_octets")
         )
-
-        state.reload()
-        with state.deferred_persistence():
-            for item in discoveries:
-                key = item["key"]
-                error = item.get("error")
-                if item["kind"] == "snmp":
-                    config = item["config"]
-                    if error is not None:
-                        failures += 1
-                        last_result = state.mark_live_poll_failed(str(error), key)
-                        if publish:
-                            await publish({"type": "poll.failed", "event": last_result["event"], "seed": key})
-                        continue
-                    discovery = item["discovery"]
-                    successes += 1
-                    if discovery.get("topology_collection", {}).get("complete") is False:
-                        incomplete_topologies += 1
-                    state.register_live_seed(seed_metadata(config, discovery))
-                    last_result = state.import_live_discovery(discovery, key, record_history=False)
-                    if publish:
-                        await publish({"type": "poll.completed", "event": last_result["event"], "seed": key})
-                    continue
-
-                if error is not None:
-                    failures += 1
-                    last_result = state.mark_smc_poll_failed(key, str(error))
-                    if publish:
-                        await publish({"type": "poll.failed", "event": last_result["event"], "smc": key})
-                    continue
-                discovery = item["discovery"]
-                successes += 1
-                state.register_smc_source(discovery["source"])
-                last_result = state.import_smc_discovery(discovery, key, record_history=False)
-                if publish:
-                    await publish({"type": "poll.completed", "event": last_result["event"], "smc": key})
-
-            state.record_interface_history()
-            if len(configs) + len(smc_configs) > 1:
-                event = state.add_event(
-                    f"Live {source} finished: {successes} source(s) ok, {failures} failed, "
-                    f"{incomplete_topologies} topology collection(s) incomplete"
-                )
-                last_result = {"event": event, "snapshot": state.snapshot(), "successes": successes, "failures": failures}
-
-            status = "succeeded" if failures == 0 and successes > 0 and incomplete_topologies == 0 else "partial" if successes > 0 else "failed"
-            state.finish_poll_run(
-                run_id, status, successes=successes, failures=failures,
-                error=f"{incomplete_topologies} incomplete topology collection(s)" if incomplete_topologies else "",
-            )
-        if last_result is not None:
-            last_result["snapshot"] = state.snapshot()
-        return last_result or {
-            "event": state.add_event("Live poll skipped: no seeds configured"),
-            "snapshot": state.snapshot(),
-            "successes": successes,
-            "failures": failures,
-        }
-    except Exception as exc:
-        state.reload()
-        state.finish_poll_run(run_id, "failed", successes=successes, failures=failures, error=str(exc))
-        raise
+    # A real importer rejects a missing device; retain compatibility with stub importers.
+    return result.get("metrics_valid", True) is not False
 
 
-async def poll_live_metrics(
-    state: WatchMeState,
-    source: str,
-    seed_configs: dict[str, SnmpSeedConfig] | None = None,
-    publish: PublishCallback | None = None,
-) -> dict[str, Any]:
+def _import_source(state: WatchMeState, item: dict, inventory: bool) -> dict:
+    key = item["key"]
+    if item["kind"] == "snmp" and not inventory:
+        payload = item["metrics"]
+        result = state.import_live_metrics(payload, key)
+        measurement = True
+    else:
+        payload = item["discovery"]
+        if item["kind"] == "snmp":
+            measurement = _has_inventory_measurement(payload, {})
+            state.register_live_seed(seed_metadata(item["config"], payload, "up" if measurement else "unknown"))
+            result = state.import_live_discovery(payload, key, record_history=False)
+            measurement = _has_inventory_measurement(payload, result)
+        else:
+            state.register_smc_source(payload["source"])
+            result = state.import_smc_discovery(payload, key, record_event=inventory, record_history=False)
+            measurement = True
+    complete = (
+        result.get("metrics_complete", True) is not False
+        and payload.get("metrics_collection", {}).get("complete", True) is not False
+        and payload.get("topology_collection", {}).get("complete", True) is not False
+        and measurement
+    )
+    if measurement:
+        # The state recorder uses original sampled_at and deduplicates observations.
+        state.record_interface_history()
+    polling = state.settings.setdefault("polling", {})
+    polling["last_poll_progress_at"] = time.time()
+    polling["last_poll_progress_source"] = key
+    state.persist()
+    return {**result, "measurement": measurement, "metrics_complete": complete}
+
+
+async def _poll_sources(
+    state: WatchMeState, source: str, seed_configs: dict | None, publish: PublishCallback | None,
+    *, inventory: bool,
+) -> dict:
     state.reload()
-    configs = seed_configs if seed_configs is not None else load_seed_configs(state)
-    if seed_configs is not None and not configs and state.seed_credentials:
-        configs = load_seed_configs(state, seed_configs)
+    generation = getattr(state, "inventory_generation", 0)
+    configs, explicit = _poll_configs(state, seed_configs)
     smc_configs = load_smc_configs(state)
     source_count = len(configs) + len(smc_configs)
     run_id = state.start_poll_run(source, seed_count=source_count)
-    if source_count == 0:
-        state.finish_poll_run(run_id, "skipped", successes=0, failures=0)
-        return {"event": None, "snapshot": state.snapshot(), "successes": 0, "failures": 0}
-
-    semaphore = asyncio.Semaphore(METRIC_POLL_CONCURRENCY)
-
-    async def read_snmp(key: str, config: SnmpSeedConfig) -> dict[str, Any]:
-        async with semaphore:
-            try:
-                return {"kind": "snmp", "key": key, "metrics": await discover_seed_metrics(config)}
-            except Exception as exc:
-                return {"kind": "snmp", "key": key, "error": exc}
-
-    async def read_smc(key: str, config: SmcSourceConfig) -> dict[str, Any]:
-        async with semaphore:
-            try:
-                return {"kind": "smc", "key": key, "discovery": await discover_smc(config)}
-            except Exception as exc:
-                return {"kind": "smc", "key": key, "error": exc}
-
-    successes = 0
-    failures = 0
+    successes = failures = incomplete = discarded = observations = 0
+    last_result = None
+    tasks = []
+    source_errors = []
     try:
-        readings = await asyncio.gather(
-            *(read_snmp(key, config) for key, config in list(configs.items())),
-            *(read_smc(key, config) for key, config in list(smc_configs.items())),
+        if not source_count:
+            _finish_run(state, run_id, "skipped", 0, 0)
+            return {"event": None, "snapshot": state.snapshot(), "successes": 0, "failures": 0}
+        semaphore = asyncio.Semaphore(SOURCE_DISCOVERY_CONCURRENCY if inventory else METRIC_POLL_CONCURRENCY)
+        known_macs = set(state.mac_labels)
+        known_macs.update(
+            str(device["mac"]) for device in state.devices
+            if device.get("device_type") == "endpoint" and device.get("mac")
         )
-        state.reload()
-        with state.deferred_persistence():
-            for item in readings:
-                key = item["key"]
-                error = item.get("error")
-                if error is not None:
-                    failures += 1
-                    if item["kind"] == "snmp":
-                        result = state.mark_live_poll_failed(str(error), key)
+
+        async def collect(item: dict) -> dict:
+            async with semaphore:
+                if item["kind"] == "smc":
+                    timeout = SMC_SOURCE_TIMEOUT_SECONDS
+                else:
+                    timeout = INVENTORY_SOURCE_TIMEOUT_SECONDS if inventory else METRIC_SOURCE_TIMEOUT_SECONDS
+                try:
+                    if item["kind"] == "smc":
+                        work = discover_smc(item["config"])
+                    elif inventory:
+                        work = discover_seed(item["config"], labeled_macs=known_macs)
                     else:
-                        result = state.mark_smc_poll_failed(key, str(error))
-                    if publish:
-                        await publish({"type": "poll.failed", "event": result["event"], "source": key})
-                    continue
+                        work = discover_seed_metrics(item["config"])
+                    payload = await asyncio.wait_for(work, timeout=timeout)
+                    if item["kind"] == "smc":
+                        stamp = time.time()
+                        payload["device"].setdefault("sampled_at", stamp)
+                        for interface in payload["device"].get("interfaces", []):
+                            interface.setdefault("sampled_at", stamp)
+                    field = "discovery" if inventory or item["kind"] == "smc" else "metrics"
+                    return {**item, field: payload}
+                except TimeoutError:
+                    return {**item, "error": TimeoutError(f"{item['kind']} source {item['key']} exceeded {timeout:g}s deadline")}
+                except Exception as exc:
+                    return {**item, "error": exc}
+
+        for key, config in configs.items():
+            guard = "credentials"
+            if explicit:
+                guard = "seed" if any(seed.get("key") == key for seed in state.seeds) else "ephemeral"
+            tasks.append(asyncio.create_task(collect({"kind": "snmp", "key": key, "config": config, "guard": guard})))
+        tasks.extend(
+            asyncio.create_task(collect({"kind": "smc", "key": key, "config": config}))
+            for key, config in smc_configs.items()
+        )
+        for finished in asyncio.as_completed(tasks):
+            item = await finished
+            error = item.get("error")
+            result = None
+            if error is None:
+                try:
+                    result = _apply_source(state, item, generation, seed_configs, lambda: _import_source(state, item, inventory))
+                except Exception as exc:
+                    error = exc
+            if error is not None:
+                def mark_failed():
+                    if item["kind"] == "snmp":
+                        return state.mark_live_poll_failed(str(error), item["key"])
+                    return state.mark_smc_poll_failed(item["key"], str(error))
 
                 try:
-                    if item["kind"] == "snmp":
-                        result = state.import_live_metrics(item["metrics"], key)
-                    else:
-                        discovery = item["discovery"]
-                        state.register_smc_source(discovery["source"])
-                        result = state.import_smc_discovery(
-                            discovery,
-                            key,
-                            record_event=False,
-                            record_history=False,
-                        )
-                except Exception as exc:
+                    result = _apply_source(state, item, generation, seed_configs, mark_failed)
+                except ConcurrentStateError:
                     failures += 1
-                    if item["kind"] == "snmp":
-                        result = state.mark_live_poll_failed(str(exc), key)
-                    else:
-                        result = state.mark_smc_poll_failed(key, str(exc))
-                    if publish:
-                        await publish({"type": "poll.failed", "event": result["event"], "source": key})
+                    source_errors.append(f"{item['key']}: could not persist failure after bounded retries")
                     continue
-                successes += 1
-                if publish and result.get("event"):
-                    await publish({"type": "poll.completed", "event": result["event"], "source": key})
-
-            state.record_interface_history()
-            status = "succeeded" if failures == 0 and successes > 0 else "partial" if successes > 0 else "failed"
-            state.finish_poll_run(run_id, status, successes=successes, failures=failures)
+                if result is not None:
+                    failures += 1
+                    source_errors.append(f"{item['key']}: {error}")
+            elif result is not None:
+                observations += 1
+                successes += bool(result["measurement"])
+                incomplete += result["metrics_complete"] is False
+            if result is None:
+                discarded += 1
+                continue
+            last_result = result
+            if publish and result.get("event"):
+                await publish({
+                    "type": "poll.failed" if error is not None else "poll.completed",
+                    "event": result["event"], "source": item["key"],
+                    "seed" if item["kind"] == "snmp" else "smc": item["key"],
+                    "metrics_complete": result.get("metrics_complete", False),
+                })
+        if successes and not (failures or incomplete or discarded):
+            status = "succeeded"
+        elif observations:
+            status = "partial"
+        else:
+            status = "failed" if failures else "aborted"
+        diagnostics = source_errors
+        if incomplete:
+            diagnostics.append(f"{incomplete} incomplete source collection(s)")
+        if discarded:
+            diagnostics.append(f"{discarded} stale source result(s) discarded")
+        error = "; ".join(diagnostics)
+        _finish_run(state, run_id, status, successes, failures, error)
         return {
-            "event": None,
-            "snapshot": state.snapshot(),
-            "successes": successes,
-            "failures": failures,
+            "event": (last_result or {}).get("event"), "snapshot": state.snapshot(),
+            "successes": successes, "failures": failures, "incomplete": incomplete,
+            "discarded": discarded, "status": status, "error": error,
         }
-    except Exception as exc:
-        state.reload()
-        state.finish_poll_run(run_id, "failed", successes=successes, failures=failures, error=str(exc))
+    except asyncio.CancelledError:
+        try:
+            _finish_run(state, run_id, "aborted", successes, failures, "poll cancelled before all sources completed")
+        except Exception as exc:
+            print(f"watch.me could not persist aborted poll run: {exc}", flush=True)
         raise
+    except Exception as exc:
+        _finish_run(state, run_id, "failed", successes, failures, str(exc))
+        raise
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def poll_live_seeds(
+    state: WatchMeState, source: str, seed_configs: dict[str, SnmpSeedConfig] | None = None,
+    publish: PublishCallback | None = None,
+) -> dict[str, Any]:
+    return await _poll_sources(state, source, seed_configs, publish, inventory=True)
+
+
+async def poll_live_metrics(
+    state: WatchMeState, source: str, seed_configs: dict[str, SnmpSeedConfig] | None = None,
+    publish: PublishCallback | None = None,
+) -> dict[str, Any]:
+    return await _poll_sources(state, source, seed_configs, publish, inventory=False)

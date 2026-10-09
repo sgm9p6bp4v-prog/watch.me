@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import sys
+import time
 from typing import Any
 from uuid import uuid5, NAMESPACE_DNS
 
@@ -34,6 +35,7 @@ SYSTEM_OIDS = {
     "sys_descr": "1.3.6.1.2.1.1.1.0",
     "sys_object_id": "1.3.6.1.2.1.1.2.0",
     "sys_name": "1.3.6.1.2.1.1.5.0",
+    "sys_uptime": "1.3.6.1.2.1.1.3.0",
 }
 
 TABLE_OIDS = {
@@ -41,8 +43,10 @@ TABLE_OIDS = {
     "if_phys_address": "1.3.6.1.2.1.2.2.1.6",
     "if_admin_status": "1.3.6.1.2.1.2.2.1.7",
     "if_oper_status": "1.3.6.1.2.1.2.2.1.8",
+    "if_in_octets": "1.3.6.1.2.1.2.2.1.10",
     "if_in_discards": "1.3.6.1.2.1.2.2.1.13",
     "if_in_errors": "1.3.6.1.2.1.2.2.1.14",
+    "if_out_octets": "1.3.6.1.2.1.2.2.1.16",
     "if_out_discards": "1.3.6.1.2.1.2.2.1.19",
     "if_out_errors": "1.3.6.1.2.1.2.2.1.20",
     "if_name": "1.3.6.1.2.1.31.1.1.1.1",
@@ -50,6 +54,7 @@ TABLE_OIDS = {
     "if_hc_out_octets": "1.3.6.1.2.1.31.1.1.1.10",
     "if_high_speed": "1.3.6.1.2.1.31.1.1.1.15",
     "if_alias": "1.3.6.1.2.1.31.1.1.1.18",
+    "if_counter_discontinuity_time": "1.3.6.1.2.1.31.1.1.1.19",
 }
 
 FAST_TABLE_OIDS = {
@@ -63,6 +68,9 @@ FAST_TABLE_OIDS = {
     "if_out_errors": "1.3.6.1.2.1.2.2.1.20",
     "if_hc_in_octets": "1.3.6.1.2.1.31.1.1.1.6",
     "if_hc_out_octets": "1.3.6.1.2.1.31.1.1.1.10",
+    "if_counter_discontinuity_time": "1.3.6.1.2.1.31.1.1.1.19",
+    # Walk the scalar's parent so the returned instance is indexed by "0".
+    "sys_uptime": "1.3.6.1.2.1.1.3",
 }
 
 LLDP_OIDS = {
@@ -132,6 +140,9 @@ OPER_STATUS = {
 MAX_ENDPOINT_MACS_PER_PORT = 8
 MULTI_MAC_SEGMENT_THRESHOLD = 1
 NEIGHBOR_MAC_PATTERN = re.compile(r"(?<![0-9a-fA-F])(?:[0-9a-fA-F]{1,2}:){5}[0-9a-fA-F]{1,2}(?![0-9a-fA-F])")
+MANDATORY_TABLE_TIMEOUT = 8.0
+MANDATORY_COLLECTION_TIMEOUT = 30.0
+MANDATORY_MAX_ROWS = 4096
 
 
 @dataclass
@@ -291,6 +302,16 @@ def _int(value: Any, default: int = 0) -> int:
         return default
 
 
+def _counter(value: Any, bits: int = 32) -> int | None:
+    if isinstance(value, (bool, float, EndOfMibView, NoSuchInstance, NoSuchObject)):
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if 0 <= number < 2 ** bits else None
+
+
 def _suffix(oid: Any, base: str) -> str | None:
     base_parts = tuple(int(part) for part in base.split("."))
     if hasattr(oid, "asTuple"):
@@ -331,29 +352,47 @@ async def _target(config: SnmpSeedConfig) -> UdpTransportTarget:
     return await UdpTransportTarget.create((config.host, config.port), timeout=2, retries=1)
 
 
-async def _get_system(config: SnmpSeedConfig) -> dict[str, str]:
-    error_indication, error_status, error_index, var_binds = await get_cmd(
-        SnmpEngine(),
-        _auth_data(config),
-        await _target(config),
-        ContextData(),
-        *(ObjectType(ObjectIdentity(oid)) for oid in SYSTEM_OIDS.values()),
-    )
-    if error_indication:
-        raise RuntimeError(str(error_indication))
-    if error_status:
-        problem = var_binds[int(error_index) - 1][0] if error_index else "unknown OID"
-        raise RuntimeError(f"{error_status.prettyPrint()} at {problem}")
-    return {key: _text(var_binds[index][1]) for index, key in enumerate(SYSTEM_OIDS)}
+def _close_engine(engine: SnmpEngine) -> None:
+    close = getattr(engine, "close_dispatcher", None)
+    if close is not None:
+        close()
+
+
+async def _get_system(config: SnmpSeedConfig) -> dict[str, Any]:
+    engine = SnmpEngine()
+    try:
+        async with asyncio.timeout(MANDATORY_TABLE_TIMEOUT):
+            error_indication, error_status, error_index, var_binds = await get_cmd(
+                engine,
+                _auth_data(config),
+                await _target(config),
+                ContextData(),
+                *(ObjectType(ObjectIdentity(oid)) for oid in SYSTEM_OIDS.values()),
+            )
+        if error_indication:
+            raise RuntimeError(str(error_indication))
+        if error_status:
+            problem = var_binds[int(error_index) - 1][0] if error_index else "unknown OID"
+            raise RuntimeError(f"{error_status.prettyPrint()} at {problem}")
+        values = {str(oid): value for oid, value in var_binds}
+        return {
+            key: _counter(values.get(oid)) if key == "sys_uptime" else _text(values.get(oid))
+            for key, oid in SYSTEM_OIDS.items()
+        }
+    finally:
+        _close_engine(engine)
 
 
 class _CollectionRows(dict):
     """Keep walk diagnostics out of row keys and preserve dict-based mocks."""
 
-    def __init__(self, rows=None, *, complete=True, errors=None):
+    def __init__(self, rows=None, *, complete=True, errors=None, observations=None):
         super().__init__(rows or {})
         self.complete = complete
         self.errors = list(errors or [])
+        self.sampled_at = time.time()
+        self.sampled_monotonic = time.monotonic()
+        self.observations = dict(observations or {})
 
 
 class _PartialWalkError(RuntimeError):
@@ -365,48 +404,68 @@ class _PartialWalkError(RuntimeError):
 async def _walk_table(
     config: SnmpSeedConfig,
     base_oid: str,
-    max_rows: int | None = None,
+    max_rows: int | None = MANDATORY_MAX_ROWS,
     snmp_engine: SnmpEngine | None = None,
     transport_target: UdpTransportTarget | None = None,
 ) -> dict[str, Any]:
     rows: dict[str, Any] = {}
+    observations: dict[str, tuple[float, float]] = {}
+    owned_engine = snmp_engine is None
+    engine = SnmpEngine() if owned_engine else snmp_engine
+    walk = None
     try:
-        async for error_indication, error_status, error_index, var_binds in bulk_walk_cmd(
-            snmp_engine or SnmpEngine(),
-            _auth_data(config),
-            transport_target or await _target(config),
-            ContextData(),
-            0,
-            25,
-            ObjectType(ObjectIdentity(base_oid)),
-            lexicographicMode=False,
-        ):
-            if error_indication:
-                raise RuntimeError(str(error_indication))
-            if error_status:
-                problem = var_binds[int(error_index) - 1][0] if error_index else "unknown OID"
-                raise RuntimeError(f"{error_status.prettyPrint()} at {problem}")
-            for oid, value in var_binds:
-                if isinstance(value, (EndOfMibView, NoSuchInstance, NoSuchObject)):
-                    continue
-                index = _suffix(oid, base_oid)
-                if index is not None:
-                    rows[index] = value
-                    if max_rows is not None and len(rows) >= max_rows:
-                        return _CollectionRows(rows, complete=False, errors=[f"max_rows={max_rows} reached"])
+        async with asyncio.timeout(MANDATORY_TABLE_TIMEOUT):
+            walk = bulk_walk_cmd(
+                engine,
+                _auth_data(config),
+                transport_target if transport_target is not None else await _target(config),
+                ContextData(),
+                0,
+                25,
+                ObjectType(ObjectIdentity(base_oid)),
+                lexicographicMode=False,
+            )
+            async for error_indication, error_status, error_index, var_binds in walk:
+                observed = (time.time(), time.monotonic())
+                if error_indication:
+                    raise RuntimeError(str(error_indication))
+                if error_status:
+                    problem = var_binds[int(error_index) - 1][0] if error_index else "unknown OID"
+                    raise RuntimeError(f"{error_status.prettyPrint()} at {problem}")
+                for oid, value in var_binds:
+                    if isinstance(value, (EndOfMibView, NoSuchInstance, NoSuchObject)):
+                        continue
+                    index = _suffix(oid, base_oid)
+                    if index is not None:
+                        rows[index] = value
+                        observations[index] = observed
+                        if max_rows is not None and len(rows) >= max_rows:
+                            return _CollectionRows(
+                                rows, complete=False, errors=[f"max_rows={max_rows} reached"],
+                                observations=observations,
+                            )
     except asyncio.CancelledError as error:
         # asyncio deadlines require the original CancelledError type.
-        error.rows = rows
+        error.rows = _CollectionRows(rows, observations=observations)
         raise
     except (RuntimeError, TimeoutError, OSError) as error:
-        raise _PartialWalkError(str(error), rows) from error
-    return _CollectionRows(rows)
+        reason = "timeout" if isinstance(error, TimeoutError) else str(error)
+        raise _PartialWalkError(reason, _CollectionRows(rows, observations=observations)) from error
+    finally:
+        try:
+            if walk is not None and hasattr(walk, "aclose"):
+                await walk.aclose()
+        finally:
+            if owned_engine:
+                _close_engine(engine)
+    return _CollectionRows(rows, observations=observations)
 
 
 async def _walk_many(config: SnmpSeedConfig, tables: dict[str, str]) -> dict[str, dict[str, Any]]:
     results: dict[str, dict[str, Any]] = {}
-    for name, oid in tables.items():
-        results[name] = await _walk_table(config, oid)
+    async with asyncio.timeout(MANDATORY_COLLECTION_TIMEOUT):
+        for name, oid in tables.items():
+            results[name] = await _walk_table(config, oid)
     return results
 
 
@@ -417,19 +476,48 @@ async def _walk_many_bounded(
 ) -> dict[str, dict[str, Any]]:
     semaphore = asyncio.Semaphore(concurrency)
     snmp_engine = SnmpEngine()
-    transport_target = await _target(config)
+    results: dict[str, dict[str, Any]] = {}
+    tasks = []
 
-    async def walk_item(name: str, oid: str) -> tuple[str, dict[str, Any]]:
-        async with semaphore:
-            return name, await _walk_table(
-                config,
-                oid,
-                snmp_engine=snmp_engine,
-                transport_target=transport_target,
+    async def walk_item(name: str, oid: str) -> None:
+        try:
+            async with semaphore:
+                results[name] = await _walk_table(
+                    config, oid, snmp_engine=snmp_engine, transport_target=transport_target,
+                )
+        except asyncio.CancelledError as error:
+            partial = getattr(error, "rows", {})
+            results[name] = _CollectionRows(
+                partial, complete=False, errors=["collection deadline"],
+                observations=getattr(partial, "observations", {}),
+            )
+            raise
+        except (RuntimeError, TimeoutError, OSError) as error:
+            partial = getattr(error, "rows", {})
+            results[name] = _CollectionRows(
+                partial, complete=False, errors=[str(error) or type(error).__name__],
+                observations=getattr(partial, "observations", {}),
             )
 
-    pairs = await asyncio.gather(*(walk_item(name, oid) for name, oid in tables.items()))
-    return dict(pairs)
+    try:
+        try:
+            async with asyncio.timeout(MANDATORY_COLLECTION_TIMEOUT):
+                transport_target = await _target(config)
+                tasks = [asyncio.create_task(walk_item(name, oid)) for name, oid in tables.items()]
+                await asyncio.gather(*tasks)
+        except TimeoutError:
+            for name in tables:
+                results.setdefault(name, _CollectionRows(complete=False, errors=["collection deadline"]))
+        return results
+    finally:
+        try:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            _close_engine(snmp_engine)
 
 
 async def _walk_optional_table(config: SnmpSeedConfig, oid: str, max_rows: int = 768) -> dict[str, Any]:
@@ -438,7 +526,10 @@ async def _walk_optional_table(config: SnmpSeedConfig, oid: str, max_rows: int =
     except (RuntimeError, TimeoutError, OSError) as error:
         partial = getattr(error, "rows", getattr(error.__cause__, "rows", {}))
         reason = "timeout" if isinstance(error, TimeoutError) else str(error)
-        return _CollectionRows(partial, complete=False, errors=[reason or type(error).__name__])
+        return _CollectionRows(
+            partial, complete=False, errors=[reason or type(error).__name__],
+            observations=getattr(partial, "observations", {}),
+        )
     if len(rows) >= max_rows and getattr(rows, "complete", True):
         return _CollectionRows(rows, complete=False, errors=[f"max_rows={max_rows} reached"])
     return rows
@@ -473,7 +564,7 @@ def _status(table: dict[str, Any], index: str, mapping: dict[int, str]) -> str:
 
 
 def _device_id(host: str, sys_name: str, sys_object_id: str) -> str:
-    seed = f"{host}|{sys_name}|{sys_object_id}"
+    seed = host.strip().lower().rstrip(".")
     return f"live-{uuid5(NAMESPACE_DNS, seed).hex[:12]}"
 
 
@@ -757,40 +848,140 @@ def _vendor_from_mac(mac: str) -> str:
     return vendors.get(oui, "unknown")
 
 
+def _metric_readings(tables: dict, system: dict | None = None) -> tuple[dict, dict, dict]:
+    sampled_at, sampled_monotonic = time.time(), time.monotonic()
+    completed = [table for table in tables.values() if hasattr(table, "sampled_monotonic")]
+    if completed:
+        latest = max(completed, key=lambda table: table.sampled_monotonic)
+        sampled_at, sampled_monotonic = latest.sampled_at, latest.sampled_monotonic
+    sys_uptime = _counter((system or {}).get("sys_uptime"))
+    if sys_uptime is None:
+        sys_uptime = _counter(tables.get("sys_uptime", {}).get("0"))
+    errors = _collection_errors(
+        tables, (name for name in FAST_TABLE_OIDS if name != "sys_uptime"), "metrics",
+    )
+    if "sys_uptime" in tables:
+        errors.extend(_collection_errors(tables, ("sys_uptime",), "metrics"))
+    if sys_uptime is None:
+        errors.append("metrics.sys_uptime: missing or unsupported")
+    indexes = set().union(*(set(table) for name, table in tables.items() if name != "sys_uptime"))
+    readings = {}
+    rejected = 0
+    ordered_indexes = sorted(
+        indexes,
+        key=lambda item: (not str(item).isdigit(), int(item) if str(item).isdigit() else str(item)),
+    )
+    for index in ordered_indexes:
+        if not str(index).isdigit() or int(index) <= 0:
+            errors.append(f"metrics: invalid ifIndex {index!r}")
+            rejected += 1
+            continue
+        reading = {
+            "if_index": index,
+            "admin_status": _status(tables.get("if_admin_status", {}), index, ADMIN_STATUS),
+            "oper_status": _status(tables.get("if_oper_status", {}), index, OPER_STATUS),
+            "sys_uptime": sys_uptime,
+            "sampled_at": sampled_at,
+            "sampled_monotonic": sampled_monotonic,
+        }
+        row_errors = []
+        for direction in ("in", "out"):
+            table_name = f"if_hc_{direction}_octets"
+            bits = 64
+            counter = _counter(tables.get(table_name, {}).get(index), bits)
+            if counter is None:
+                table_name = f"if_{direction}_octets"
+                bits = 32
+                counter = _counter(tables.get(table_name, {}).get(index), bits)
+            reading[f"{direction}_octets"] = counter
+            reading[f"{direction}_counter_bits"] = bits if counter is not None else None
+            observed = getattr(tables.get(table_name), "observations", {}).get(index)
+            if observed is None:
+                table = tables.get(table_name)
+                observed = (
+                    getattr(table, "sampled_at", sampled_at),
+                    getattr(table, "sampled_monotonic", sampled_monotonic),
+                )
+            reading[f"{direction}_sampled_at"] = observed[0] if counter is not None else None
+            reading[f"{direction}_sampled_monotonic"] = observed[1] if counter is not None else None
+            for kind in ("errors", "discards"):
+                field = f"{direction}_{kind}"
+                reading[field] = _counter(tables.get(f"if_{field}", {}).get(index))
+                if reading[field] is None:
+                    row_errors.append(f"missing or unsupported {field}")
+            if counter is None:
+                row_errors.append(f"missing or unsupported {direction}_octets")
+        reading["counter_bits"] = (
+            reading["in_counter_bits"]
+            if reading["in_counter_bits"] == reading["out_counter_bits"] else None
+        )
+        discontinuity = _counter(tables.get("if_counter_discontinuity_time", {}).get(index))
+        reading["if_counter_discontinuity_time"] = discontinuity
+        reading["counter_discontinuity_time"] = discontinuity
+        if discontinuity is None:
+            row_errors.append("missing or unsupported if_counter_discontinuity_time")
+        status_valid = False
+        for field, mapping in (("admin_status", ADMIN_STATUS), ("oper_status", OPER_STATUS)):
+            valid = _counter(tables.get(f"if_{field}", {}).get(index)) in mapping
+            status_valid |= valid
+            if not valid:
+                row_errors.append(f"missing or unsupported {field}")
+        reading["metrics_valid"] = status_valid or any(
+            reading[f"{direction}_{kind}"] is not None
+            for direction in ("in", "out") for kind in ("octets", "errors", "discards")
+        )
+        reading["metrics_complete"] = not row_errors and sys_uptime is not None
+        if not reading["metrics_valid"]:
+            rejected += 1
+            row_errors.append("no usable measurements")
+        errors.extend(f"metrics.if{index}: {reason}" for reason in row_errors)
+        readings[index] = reading
+    usable = sum(reading["metrics_valid"] for reading in readings.values())
+    if not usable:
+        errors.append("metrics: no usable interface measurements")
+    metadata = {"complete": not errors, "errors": list(dict.fromkeys(errors))}
+    counts = {
+        "metric_interfaces": usable,
+        "rejected_interfaces": rejected,
+        "counter_interfaces": sum(
+            reading["in_octets"] is not None and reading["out_octets"] is not None
+            for reading in readings.values()
+        ),
+    }
+    return readings, metadata, counts
+
+
+async def _collect_all(*collections):
+    tasks = [asyncio.create_task(collection) for collection in collections]
+    try:
+        return await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def discover_seed_metrics(config: SnmpSeedConfig) -> dict[str, Any]:
     tables = await _walk_many_bounded(config, FAST_TABLE_OIDS)
-    indexes = sorted(
-        set().union(*(set(table) for table in tables.values())),
-        key=lambda item: [int(part) if part.isdigit() else part for part in item.split(".")],
-    )
-    interfaces = []
-    for index in indexes:
-        hc_in = tables["if_hc_in_octets"].get(index)
-        hc_out = tables["if_hc_out_octets"].get(index)
-        interfaces.append(
-            {
-                "if_index": index,
-                "admin_status": _status(tables["if_admin_status"], index, ADMIN_STATUS),
-                "oper_status": _status(tables["if_oper_status"], index, OPER_STATUS),
-                "in_octets": _int(hc_in if hc_in is not None else tables["if_in_octets"].get(index)),
-                "out_octets": _int(hc_out if hc_out is not None else tables["if_out_octets"].get(index)),
-                "in_errors": _int(tables["if_in_errors"].get(index)),
-                "out_errors": _int(tables["if_out_errors"].get(index)),
-                "in_discards": _int(tables["if_in_discards"].get(index)),
-                "out_discards": _int(tables["if_out_discards"].get(index)),
-            }
-        )
+    readings, metadata, counts = _metric_readings(tables)
+    interfaces = [reading for reading in readings.values() if reading["metrics_valid"]]
+    if not interfaces:
+        raise RuntimeError("No usable SNMP interface metrics: " + "; ".join(metadata["errors"]))
     return {
-        "system": {},
+        "system": {"sys_uptime": interfaces[0]["sys_uptime"]},
+        "sampled_at": interfaces[0]["sampled_at"],
+        "sampled_monotonic": interfaces[0]["sampled_monotonic"],
         "interfaces": interfaces,
-        "counts": {"interfaces": len(interfaces)},
+        "metrics_collection": metadata,
+        "counts": {"interfaces": len(interfaces), **counts},
     }
 
 
 async def discover_seed(config: SnmpSeedConfig, labeled_macs: set[str] | None = None) -> dict[str, Any]:
     labeled_endpoint_macs = {_normalize_mac(mac) for mac in (labeled_macs or set())}
     labeled_endpoint_macs.discard("")
-    system, tables, lldp, local_lldp, remote_mgmt, bridge, q_bridge, arp = await asyncio.gather(
+    system, tables, lldp, local_lldp, remote_mgmt, bridge, q_bridge, arp = await _collect_all(
         _get_system(config),
         _walk_many(config, TABLE_OIDS),
         _walk_many(config, LLDP_OIDS),
@@ -800,6 +991,8 @@ async def discover_seed(config: SnmpSeedConfig, labeled_macs: set[str] | None = 
         _walk_many_optional(config, Q_BRIDGE_OIDS),
         _walk_many_optional(config, ARP_OIDS),
     )
+    readings, metrics_collection, metric_counts = _metric_readings(tables, system)
+    system = {**system, "sys_uptime": _counter(system.get("sys_uptime"))}
 
     sys_name = system.get("sys_name") or config.host
     sys_descr = system.get("sys_descr") or "SNMP device"
@@ -807,7 +1000,7 @@ async def discover_seed(config: SnmpSeedConfig, labeled_macs: set[str] | None = 
     management_mac = await _resolve_management_mac(config.host)
     lldp_oid_profile = "standard"
     if sys_object_id.startswith(FS_ENTERPRISE_OID) and not _has_lldp_remote_rows(lldp):
-        fs_lldp, fs_local_lldp, fs_remote_mgmt = await asyncio.gather(
+        fs_lldp, fs_local_lldp, fs_remote_mgmt = await _collect_all(
             _walk_many(config, FS_LLDP_OIDS),
             _walk_many(config, FS_LLDP_LOCAL_OIDS),
             _walk_many_optional(config, FS_LLDP_REMOTE_MGMT_OIDS),
@@ -819,13 +1012,7 @@ async def discover_seed(config: SnmpSeedConfig, labeled_macs: set[str] | None = 
             lldp_oid_profile = "fs-private"
     device_id = _device_id(config.host, sys_name, sys_object_id)
 
-    indexes = sorted(
-        set(tables["if_descr"])
-        | set(tables["if_name"])
-        | set(tables["if_admin_status"])
-        | set(tables["if_oper_status"]),
-        key=lambda item: [int(part) if part.isdigit() else part for part in item.split(".")],
-    )
+    indexes = sorted(readings, key=lambda item: int(item))
     interfaces = []
     interface_by_index: dict[str, dict[str, Any]] = {}
     for index in indexes:
@@ -837,17 +1024,10 @@ async def discover_seed(config: SnmpSeedConfig, labeled_macs: set[str] | None = 
             "if_alias": _text(tables["if_alias"].get(index)),
             "if_descr": _text(tables["if_descr"].get(index)),
             "if_phys_address": _octets_text(tables["if_phys_address"].get(index)),
-            "if_high_speed": _int(tables["if_high_speed"].get(index)),
-            "admin_status": _status(tables["if_admin_status"], index, ADMIN_STATUS),
-            "oper_status": _status(tables["if_oper_status"], index, OPER_STATUS),
+            "if_high_speed": _counter(tables["if_high_speed"].get(index)),
+            **readings[index],
             "in_bps": None,
             "out_bps": None,
-            "in_octets": _int(tables["if_hc_in_octets"].get(index)),
-            "out_octets": _int(tables["if_hc_out_octets"].get(index)),
-            "in_errors": _int(tables["if_in_errors"].get(index)),
-            "out_errors": _int(tables["if_out_errors"].get(index)),
-            "in_discards": _int(tables["if_in_discards"].get(index)),
-            "out_discards": _int(tables["if_out_discards"].get(index)),
             "vlan_pvid": "",
             "vlan_tagged": [],
             "vlan_untagged": [],
@@ -962,10 +1142,10 @@ async def discover_seed(config: SnmpSeedConfig, labeled_macs: set[str] | None = 
                         "oper_status": "unknown",
                         "in_bps": None,
                         "out_bps": None,
-                        "in_errors": 0,
-                        "out_errors": 0,
-                        "in_discards": 0,
-                        "out_discards": 0,
+                        "in_errors": None,
+                        "out_errors": None,
+                        "in_discards": None,
+                        "out_discards": None,
                         "alerting_enabled": False,
                     }
                 ],
@@ -1075,10 +1255,10 @@ async def discover_seed(config: SnmpSeedConfig, labeled_macs: set[str] | None = 
                         "oper_status": "observed",
                         "in_bps": None,
                         "out_bps": None,
-                        "in_errors": 0,
-                        "out_errors": 0,
-                        "in_discards": 0,
-                        "out_discards": 0,
+                        "in_errors": None,
+                        "out_errors": None,
+                        "in_discards": None,
+                        "out_discards": None,
                         "alerting_enabled": False,
                     }
                 ],
@@ -1158,10 +1338,10 @@ async def discover_seed(config: SnmpSeedConfig, labeled_macs: set[str] | None = 
                         "oper_status": "observed",
                         "in_bps": None,
                         "out_bps": None,
-                        "in_errors": 0,
-                        "out_errors": 0,
-                        "in_discards": 0,
-                        "out_discards": 0,
+                        "in_errors": None,
+                        "out_errors": None,
+                        "in_discards": None,
+                        "out_discards": None,
                         "alerting_enabled": False,
                     }
                 ],
@@ -1233,10 +1413,10 @@ async def discover_seed(config: SnmpSeedConfig, labeled_macs: set[str] | None = 
                         "oper_status": "observed",
                         "in_bps": None,
                         "out_bps": None,
-                        "in_errors": 0,
-                        "out_errors": 0,
-                        "in_discards": 0,
-                        "out_discards": 0,
+                        "in_errors": None,
+                        "out_errors": None,
+                        "in_discards": None,
+                        "out_discards": None,
                         "alerting_enabled": False,
                     }
                 ],
@@ -1263,7 +1443,7 @@ async def discover_seed(config: SnmpSeedConfig, labeled_macs: set[str] | None = 
         "ip": config.host,
         "vendor": "FS" if "FS" in sys_descr.upper() or "FIBERSTORE" in sys_descr.upper() else "unknown",
         "model": sys_descr.splitlines()[0][:80],
-        "status": "up",
+        "status": "up" if metric_counts["metric_interfaces"] else "unknown",
         "fingerprint": f"uuid+{sys_object_id}+{sys_name}",
         "management_mac": management_mac,
         "management_mac_source": "local-arp" if management_mac else "",
@@ -1276,6 +1456,9 @@ async def discover_seed(config: SnmpSeedConfig, labeled_macs: set[str] | None = 
         "candidates": candidates,
         "links": candidate_links,
         "system": system,
+        "sampled_at": next(iter(readings.values()), {}).get("sampled_at"),
+        "sampled_monotonic": next(iter(readings.values()), {}).get("sampled_monotonic"),
+        "metrics_collection": metrics_collection,
         "topology_collection": {
             "complete": not (lldp_errors or fdb_errors),
             "lldp_complete": not lldp_errors,
@@ -1284,6 +1467,7 @@ async def discover_seed(config: SnmpSeedConfig, labeled_macs: set[str] | None = 
         },
         "counts": {
             "interfaces": len(interfaces),
+            **metric_counts,
             "lldp_candidates": len(remote_indexes),
             "if_descr_rows": len(tables["if_descr"]),
             "if_name_rows": len(tables["if_name"]),

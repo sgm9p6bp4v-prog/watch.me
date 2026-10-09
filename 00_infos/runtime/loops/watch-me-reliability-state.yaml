@@ -1,0 +1,47 @@
+sprint: watch-me-reliability
+status: complete
+objective: Correct the verified monitoring data, persistence and recovery defects in the 2026-10-09 audit.
+branch: codex/seed-endpoint-layout
+baseline_commit: 7161cff
+decisions:
+  - Preserve FastAPI, SQLite, all operational inventory, credentials and map positions.
+  - No installation, download, switch changes or network stress tests.
+  - Merge independent database edits transactionally; reject conflicting edits explicitly.
+  - Missing, stale, inferred and shared-port measurements must not masquerade as valid individual samples.
+  - Keep the existing source API compatible; retain existing device IDs during identity migration.
+  - User decision: in-app alerts only, no external notification delivery.
+  - User decision: loopback access only on this Mac; no LAN exposure.
+orchestration:
+  parent: persistence, state, poller, API, regression integration and live verification
+  backup_worker: watch_me/backup.py and backup/restore scripts, isolated backup tests
+  snmp_worker: watch_me/snmp_live.py and isolated SNMP validity tests
+  frontend_worker: web/app.js, web/styles.css and isolated history/recovery tests
+infrastructure_note: Referenced infra--ci-cd blueprint is unavailable on this host; scoped local sprint state records execution.
+previous_sprint: watch-me-rebrand; original manifest reference restored without closing the unverified earlier sprint.
+checks:
+  baseline_checkpoint: complete
+  persistence_and_samples: verified
+  topology_identity_alerts: verified
+  snmp_validity: verified
+  backup_restore: verified
+  frontend_history: verified
+  poller_progress: verified
+  regression_and_review: verified
+  live_verification: verified_with_documented_partial_sources
+next_actions: []
+evidence:
+  python_final: 321 passed, including the final timeout-alert and counter-baseline regressions.
+  javascript_final: 72 passed, zero skipped; browser fixture verified at five desktop/mobile sizes.
+  independent_review: Two P2 findings reproduced, corrected and re-reviewed; no further P1/P2 in the scoped backend follow-up review.
+  backup_restore: SQLite integrity_check ok, 76 devices, 12 SNMP seeds, 2 SMC hosts, 36667 samples in temporary restore.
+  live_api: HTTP 200, loopback-only 127.0.0.1:5173, managed poller alive, database integrity_check ok.
+  live_metrics: 14 sources succeeded and zero failed in repeated approximately 30-second cycles; incomplete collection remains explicit.
+  preservation: All 14 managed source IDs and their interface IDs retained; decrypted credentials and MAC/device labels unchanged.
+  map_positions: At 11:46:02 UTC, all 65 surviving positioned baseline devices retained their exact coordinates after refreshing both open browser instances.
+  report: 90_reports/watch-me-reliability-verification-2026-10-09.md
+residuals:
+  - HOLD-WATCH-ME-INVENTORY-165 remains OPEN; metrics recover, but full inventory timed out twice.
+  - Sources .100 and .120 lack counter discontinuity data, so their affected rates remain unverified.
+  - No disruptive switch tests, long-term soak, fresh install, off-machine restore or production certification performed.
+  - No push; closeout commit is local only.
+ask_gates: []

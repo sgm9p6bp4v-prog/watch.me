@@ -681,6 +681,7 @@ body:not(.presentation-mode) .presentation-shell {
 
 .dashboard-showcase {
   z-index: 3;
+  min-height: max(100svh, calc(clamp(358px, 39.5vh, 424px) + 68px + min(59vh, 640px)));
   color: #080808;
   background: #d9d9d9;
   font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
@@ -846,6 +847,7 @@ body:not(.presentation-mode) .presentation-shell {
 }
 
 .ops-tile {
+  min-width: 0;
   min-height: 116px;
   display: grid;
   align-content: start;
@@ -883,15 +885,16 @@ body:not(.presentation-mode) .presentation-shell {
 
 .ops-tile > strong {
   overflow-wrap: anywhere;
-  font-size: clamp(20px, 1.45vw, 30px);
+  font-size: 20px;
   font-weight: 950;
-  line-height: 0.95;
+  line-height: 1.08;
   text-transform: uppercase;
 }
 
 .ops-tile > small,
 .ops-tile > em {
   display: block;
+  overflow-wrap: anywhere;
   color: rgba(8, 8, 8, 0.72);
   font-size: 11px;
   font-style: normal;
@@ -1222,6 +1225,14 @@ body:not(.presentation-mode) .presentation-shell {
 .dashboard-detail-empty {
   margin: 0;
   font-size: 18px;
+}
+
+.dashboard-alert-thresholds {
+  margin: 0 0 12px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
 }
 
 .dashboard-alert-list,
@@ -1807,6 +1818,7 @@ body:not(.presentation-mode) .presentation-shell {
 .device-interface-item strong,
 .device-interface-item span {
   display: block;
+  overflow-wrap: anywhere;
 }
 
 .device-interface-item strong {
@@ -2017,6 +2029,7 @@ body.history-overlay-open .history-showcase {
 
 .history-interface-card {
   position: relative;
+  min-width: 0;
   min-height: 0;
   display: grid;
   grid-template-rows: auto auto;
@@ -2045,18 +2058,83 @@ body.history-overlay-open .history-showcase {
 
 .history-interface-meta strong {
   color: #f3e7bf;
-  font-size: clamp(18px, 1.45vw, 27px);
+  font-size: 18px;
   font-weight: 950;
   line-height: 0.98;
   text-transform: uppercase;
+  overflow-wrap: anywhere;
+}
+
+.history-current {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+}
+
+.history-interface-meta .history-traffic-warning {
+  color: #9fdacb;
+}
+
+.history-charts {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.history-chart-caption,
+.history-time-range,
+.history-legend {
+  margin: 0;
+  color: rgba(238, 226, 187, 0.8);
+  font-size: 11px;
+  font-weight: 650;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.history-direction {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr);
+  gap: 6px;
+  align-items: center;
+}
+
+.history-direction-label {
+  font-size: 11px;
+  font-weight: 900;
+}
+
+.history-time-range {
+  display: flex;
+  justify-content: space-between;
+  padding-left: 28px;
+  gap: 12px;
+}
+
+.history-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+}
+
+.history-legend > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.history-legend .history-pill {
+  flex: 0 0 14px;
+  width: 14px;
 }
 
 .history-pill-grid {
   display: grid;
-  grid-template-columns: repeat(18, minmax(8px, 1fr));
-  grid-template-rows: repeat(7, auto);
+  grid-template-columns: repeat(18, minmax(0, 1fr));
+  grid-template-rows: repeat(7, minmax(0, 1fr));
   gap: 3px;
   width: 100%;
+  aspect-ratio: 4 / 1;
 }
 
 .history-pill {
@@ -2068,6 +2146,21 @@ body.history-overlay-open .history-showcase {
 
 .history-pill.is-active {
   background: #eee2bb;
+}
+
+.history-pill.is-gap {
+  background: transparent;
+  border: 1px dashed rgba(238, 226, 187, 0.32);
+}
+
+.history-pill.is-zero {
+  background: transparent;
+  border: 1px solid #9fdacb;
+}
+
+.history-pill.is-partial {
+  outline: 1px dashed #9fdacb;
+  outline-offset: -1px;
 }
 
 .history-empty {
@@ -2781,6 +2874,58 @@ tr.clickable-row:hover {
   }
 }
 
+@media (max-width: 1200px), (max-height: 900px) {
+  .dashboard-showcase {
+    min-height: 100svh;
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+    padding: 112px 24px 24px;
+  }
+
+  .dashboard-live,
+  .dashboard-action-row,
+  .dashboard-seed-summary,
+  .dashboard-ops-grid,
+  .dashboard-card-row {
+    position: relative;
+    inset: auto;
+  }
+
+  .dashboard-live {
+    order: 0;
+    width: auto;
+    text-align: left;
+  }
+
+  .dashboard-live li {
+    white-space: normal;
+  }
+
+  .dashboard-action-row {
+    order: 1;
+    flex-wrap: wrap;
+    gap: 14px 24px;
+  }
+
+  .dashboard-seed-summary {
+    order: 2;
+    max-width: 100%;
+  }
+
+  .dashboard-ops-grid {
+    order: 3;
+    width: auto;
+    min-width: 0;
+  }
+
+  .dashboard-card-row {
+    order: 4;
+    margin: 4px 0 0;
+    height: auto;
+  }
+}
+
 @media (max-width: 980px) {
   .app-shell {
     grid-template-columns: 1fr;
@@ -2915,26 +3060,7 @@ tr.clickable-row:hover {
   }
 
   .dashboard-showcase {
-    min-height: 1500px;
-  }
-
-  .dashboard-live {
-    top: 96px;
-    left: 24px;
-    right: 24px;
-    width: auto;
-    text-align: left;
-  }
-
-  .dashboard-live li {
-    white-space: normal;
-  }
-
-  .dashboard-action-row {
-    top: 330px;
-    left: 24px;
-    flex-wrap: wrap;
-    gap: 14px 24px;
+    padding: 96px 24px 24px;
   }
 
   .dashboard-action-button {
@@ -2942,27 +3068,12 @@ tr.clickable-row:hover {
     font-size: 26px;
   }
 
-  .dashboard-seed-summary {
-    top: 406px;
-    left: 24px;
-    max-width: calc(100vw - 48px);
-  }
-
   .dashboard-ops-grid {
-    top: 452px;
-    left: 24px;
-    right: 24px;
-    width: auto;
-    min-width: 0;
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .dashboard-card-row {
     --card-preview-height: 460px;
-    position: relative;
-    inset: auto;
-    margin: 650px 24px 24px;
-    height: auto;
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 0;
@@ -3075,7 +3186,7 @@ tr.clickable-row:hover {
   }
 
   .dashboard-showcase {
-    min-height: 2360px;
+    padding: 92px 20px 24px;
   }
 
   .landing-code {
@@ -3110,20 +3221,7 @@ tr.clickable-row:hover {
     padding: 24px;
   }
 
-  .dashboard-showcase {
-    min-height: 1860px;
-  }
-
-  .dashboard-live {
-    top: 92px;
-    left: 20px;
-    right: 20px;
-  }
-
   .dashboard-action-row {
-    top: 390px;
-    left: 20px;
-    right: 20px;
     display: grid;
     grid-template-columns: minmax(0, 220px);
     gap: 12px;
@@ -3134,14 +3232,7 @@ tr.clickable-row:hover {
     min-width: 0;
   }
 
-  .dashboard-seed-summary {
-    top: 610px;
-    left: 20px;
-    max-width: calc(100vw - 40px);
-  }
-
   .dashboard-card-row {
-    margin: 654px 20px 24px;
     display: grid;
     grid-template-columns: 1fr;
   }
