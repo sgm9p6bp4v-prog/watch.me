@@ -1,0 +1,34 @@
+sprint: watch-me-mvp-validation
+status: implementing
+objective: Make port alert selection persistent, diagnose inventory source .165, and prepare non-disruptive MVP acceptance checks.
+branch: codex/seed-endpoint-layout
+baseline_commit: cf530e6
+previous_sprint: watch-me-rebrand; preserve its state and restore its manifest reference at closeout.
+scope:
+  - Per-interface alert opt-out for managed SNMP seeds, without disabling polling or history.
+  - Bounded read-only SNMP diagnostics for .165 and regression-tested fixes supported by evidence.
+  - Isolated fault/recovery tests and a practical live acceptance runbook.
+decisions:
+  - Preserve all current port alerting defaults; do not silence any operational port automatically.
+  - Persist choices by stable device/interface IDs in existing database-backed settings.
+  - Disabling alerts is an explicit exclusion, not a claim that a fault recovered.
+  - Keep loopback-only access and in-app alarms only.
+  - No installs, downloads, switch changes, stress tests or disruptive LAN tests.
+  - Live cable/port/reboot tests require the user's choice of a non-critical port and maintenance window.
+orchestration:
+  parent: state/API alert policy, integration, regression verification and closeout
+  frontend_worker: web/app.js, web/styles.css, isolated port-alert UI tests
+  snmp_worker: watch_me/snmp_live.py, bounded diagnostics and isolated SNMP regression tests
+infrastructure_note: Referenced infra--ci-cd sprint blueprint is unavailable on this host; scoped local state records the execution.
+checks:
+  interface_policy: pending
+  interface_ui: pending
+  inventory_165: pending
+  isolated_fault_tests: pending
+  live_disruptive_tests: awaiting_user_port_and_window
+  regressions_and_review: pending
+next_actions:
+  - Implement persistent port alert choices without erasing measurements or falsely resolving alarms.
+  - Isolate .165 collection deadlines and preserve partial evidence.
+  - Verify regressions, browser controls, restart and database preservation.
+  - Record live test prerequisites and limits without claiming a soak test has completed.
