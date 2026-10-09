@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from netwatch_light.metrics import build_interface_metric_samples, load_metric_catalog
+from watch_me.metrics import build_interface_metric_samples, load_metric_catalog
 
 
 def test_metric_catalog_loads_and_filters_missing_numeric_values():

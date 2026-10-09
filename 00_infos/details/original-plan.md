@@ -1,4 +1,4 @@
-# Historischer NetWatch-Entwurf
+# Historischer watch.me-Entwurf
 
 > Archivierter Ausgangsplan. Nicht der aktuelle Runtime-Stand und keine
 > operative Source of Truth. Der aktuelle Stand steht in
@@ -10,7 +10,7 @@ Ecco un piano di lavoro completo.
 
 
 
-NetWatch — Piano di lavoro completo
+watch.me — Piano di lavoro completo
 
 1. Stack tecnologico
 Server (gira sulla macchina centrale)
@@ -65,7 +65,7 @@ Le tabelle principali sono: hosts (inventario apparati), interfaces (porte monit
 6. Struttura del progetto e deployment
 
 
-netwatch/
+watch_me/
 ├── backend/
 │   ├── api/          # Route FastAPI (hosts, metrics, alerts, topology)
 │   ├── collectors/   # Moduli SNMP, ICMP, SSH, API vendor

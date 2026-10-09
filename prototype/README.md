@@ -1,4 +1,4 @@
-# NetWatch MVP prototype
+# watch.me MVP prototype
 
 This is a dependency-free working web prototype based on `TECHNICAL_AUDIT.md`.
 

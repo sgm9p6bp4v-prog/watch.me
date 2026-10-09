@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 
-from netwatch_light import snmp_live
+from watch_me import snmp_live
 
 
 def _empty_tables(definitions: dict[str, str]) -> dict[str, dict[str, object]]:

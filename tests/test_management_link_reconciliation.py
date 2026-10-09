@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from netwatch_light.state import NetWatchState
+from watch_me.state import WatchMeState
 
 
 def _switch(device_id: str, ip: str, mac: str, interface_mac: str) -> dict:
@@ -25,7 +25,7 @@ def _switch(device_id: str, ip: str, mac: str, interface_mac: str) -> dict:
 
 
 def test_fdb_endpoint_matching_seed_management_mac_is_merged_into_seed():
-    state = NetWatchState()
+    state = WatchMeState()
     source = _switch("switch-a", "192.168.100.100", "64:9d:99:00:00:01", "64:9d:99:00:00:02")
     target = _switch("switch-b", "192.168.100.120", "64:9d:99:08:74:48", "64:9d:99:08:74:49")
     endpoint = {
@@ -74,7 +74,7 @@ def test_fdb_endpoint_matching_seed_management_mac_is_merged_into_seed():
 
 
 def test_live_merge_preserves_a_previously_resolved_management_mac():
-    state = NetWatchState()
+    state = WatchMeState()
     existing = _switch("switch-b", "192.168.100.120", "64:9d:99:08:74:48", "64:9d:99:08:74:49")
     existing["management_mac_source"] = "local-arp"
     replacement = _switch("switch-b", "192.168.100.120", "", "64:9d:99:08:74:49")
@@ -87,7 +87,7 @@ def test_live_merge_preserves_a_previously_resolved_management_mac():
 
 
 def test_current_port_description_refreshes_a_persisted_management_link():
-    state = NetWatchState()
+    state = WatchMeState()
     source = _switch("switch-a", "192.168.100.100", "64:9d:99:00:00:01", "64:9d:99:00:00:02")
     target = _switch("switch-b", "192.168.100.120", "64:9d:99:08:74:48", "64:9d:99:08:74:49")
     state.devices = [source, target]

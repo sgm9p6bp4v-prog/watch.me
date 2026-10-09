@@ -55,7 +55,7 @@ def _nullable_float(value: Any) -> float | None:
         return None
 
 
-class NetWatchState:
+class WatchMeState:
     """State container for the light app, persisted through the configured store."""
 
     def __init__(

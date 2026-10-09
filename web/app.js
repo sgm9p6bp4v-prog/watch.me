@@ -3,6 +3,27 @@ import { PresentationScroll, wheelPixels } from "./presentation-scroll.mjs";
 const TOPOLOGY_LAYOUT_VERSION = "organic-seed-zones-v7";
 const TOPOLOGY_MIN_ZOOM = 0.03;
 
+function readBrandedPreference(storageName, key, legacyKey) {
+  try {
+    const storage = window[storageName];
+    if (!storage) return null;
+    const current = storage.getItem(key);
+    if (current !== null) return current;
+    const legacy = storage.getItem(legacyKey);
+    if (legacy !== null) {
+      try {
+        storage.setItem(key, legacy);
+        storage.removeItem(legacyKey);
+      } catch {
+        // A readable preference remains valid when migration writes are blocked.
+      }
+    }
+    return legacy;
+  } catch {
+    return null;
+  }
+}
+
 const appState = {
   selectedView: "home",
   selectedDeviceId: "core-01",
@@ -11,7 +32,7 @@ const appState = {
   topologyLayoutSignature: "",
   topologyStructure: null,
   topologyCleaning: false,
-  topologyLayoutMigrationPending: window.localStorage?.getItem("netwatch.topologyLayoutVersion") !== TOPOLOGY_LAYOUT_VERSION,
+  topologyLayoutMigrationPending: readBrandedPreference("localStorage", "watch.me.topologyLayoutVersion", "netwatch.topologyLayoutVersion") !== TOPOLOGY_LAYOUT_VERSION,
   topologyLogicalSize: { width: 1, height: 1 },
   topologyZoom: 1,
   topologyZoomUserSet: false,
@@ -19,7 +40,7 @@ const appState = {
   draggingNode: null,
   panningMap: null,
   selectedDeviceIndex: 0,
-  monitorViewMode: window.localStorage?.getItem("netwatch.monitorViewMode") === "grid" ? "grid" : "carousel",
+  monitorViewMode: readBrandedPreference("localStorage", "watch.me.monitorViewMode", "netwatch.monitorViewMode") === "grid" ? "grid" : "carousel",
   monitorSearchQuery: "",
   deviceCarouselDrag: null,
   deviceCarouselSuppressClick: false,
@@ -97,7 +118,7 @@ function selectPatternBreakImage() {
 
   let previous = "";
   try {
-    previous = window.sessionStorage.getItem("netwatch-pattern-break-image") || "";
+    previous = readBrandedPreference("sessionStorage", "watch.me-pattern-break-image", "netwatch-pattern-break-image") || "";
   } catch {
     // Storage can be unavailable in private browsing; random selection still works.
   }
@@ -108,7 +129,7 @@ function selectPatternBreakImage() {
   image.dataset.variant = selected;
 
   try {
-    window.sessionStorage.setItem("netwatch-pattern-break-image", selected);
+    window.sessionStorage.setItem("watch.me-pattern-break-image", selected);
   } catch {
     // Keep the selected image even when session storage is unavailable.
   }
@@ -606,7 +627,7 @@ async function saveTopologyLayout() {
   const result = await topologyLayoutSaveQueue;
   if (result.snapshot) appState.snapshot = result.snapshot;
   if (appState.topologyLayoutMigrationPending) {
-    window.localStorage?.setItem("netwatch.topologyLayoutVersion", TOPOLOGY_LAYOUT_VERSION);
+    window.localStorage?.setItem("watch.me.topologyLayoutVersion", TOPOLOGY_LAYOUT_VERSION);
     appState.topologyLayoutMigrationPending = false;
   }
 }
@@ -1444,7 +1465,7 @@ function updateMonitorViewControls() {
 function setMonitorViewMode(mode) {
   appState.monitorViewMode = mode === "grid" ? "grid" : "carousel";
   try {
-    window.localStorage.setItem("netwatch.monitorViewMode", appState.monitorViewMode);
+    window.localStorage.setItem("watch.me.monitorViewMode", appState.monitorViewMode);
   } catch {
     // Ignore private-mode storage failures; the in-memory setting still works.
   }

@@ -1,8 +1,8 @@
 contract_version: "2.0"
 
 repo:
-  name: "client--francesco-network-monitor"
-  description: "NetWatch Light: lokaler FastAPI/SNMP-Netzwerkmonitor als begrenzter MVP und Architektur-Prototyp"
+  name: "watch.me"
+  description: "watch.me: lokaler FastAPI/SNMP-Netzwerkmonitor als begrenzter MVP und Architektur-Prototyp"
   suite: "client"
   status: "active"
 
@@ -20,15 +20,15 @@ stack:
   test_framework: null
 
 paths:
-  source: "netwatch_light/"
+  source: "watch_me/"
   tests: null
   docs: "00_infos/"
   context: "00_infos/llm-context.md"
   holds: null
-  entrypoint: "netwatch_light/main.py"
+  entrypoint: "watch_me/main.py"
 
 commands:
-  dev: "scripts/run_light_app.sh"
+  dev: "scripts/run_watch.me.sh"
   build: null
   test: null
   lint: null
@@ -67,9 +67,9 @@ depends_on:
 documentation:
   standard_version: "1.0"
   reviewed_paths:
-    - "LIGHT_APP.md"
+    - "watch.me.md"
     - "TECHNICAL_AUDIT.md"
-    - "netwatch_light/"
-    - "scripts/run_light_app.sh"
+    - "watch_me/"
+    - "scripts/run_watch.me.sh"
   review_evidence: "00_infos/llm-context.md"
   runbooks_not_applicable_reason: null

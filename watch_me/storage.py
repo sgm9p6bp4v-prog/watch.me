@@ -260,7 +260,10 @@ def default_database_url(root_dir: Path) -> str:
     configured = os.getenv("DATABASE_URL", "").strip()
     if configured:
         return configured
-    sqlite_path = root_dir / "data" / "netwatch.db"
+    sqlite_path = root_dir / "data" / "watch.me.db"
+    legacy_path = root_dir / "data" / "netwatch.db"
+    if not sqlite_path.exists() and legacy_path.exists():
+        sqlite_path = legacy_path
     sqlite_path.parent.mkdir(parents=True, exist_ok=True)
     return f"sqlite:///{sqlite_path.as_posix()}"
 

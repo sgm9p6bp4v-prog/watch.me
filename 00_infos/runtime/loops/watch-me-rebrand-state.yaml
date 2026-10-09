@@ -1,0 +1,22 @@
+sprint: watch-me-rebrand
+status: implementing
+objective: Rename the application and repository to watch.me without losing existing data.
+branch: codex/seed-endpoint-layout
+scope:
+  - Branding, source package, scripts, assets and documentation
+  - Backward-compatible credentials, backups and browser preferences
+  - Verified GitHub repository rename
+decisions:
+  - Python identifiers use watch_me; product and file names use watch.me.
+  - Existing encrypted credentials and runtime inventory must remain readable.
+  - Generated adapters receive only mechanical branding synchronization.
+  - No dependencies are installed or downloaded.
+orchestration:
+  worker: backup and credential compatibility with focused regression tests
+  parent: mechanical rename, browser preference migration, live verification and review
+infrastructure_note: Referenced infra--ci-cd sprint blueprint and context-sync generator are not available on this host; local sprint state records the scoped execution.
+next_actions:
+  - Complete rename and compatibility changes
+  - Run Python and JavaScript regression suites
+  - Stop services, back up and rename local data files, then verify live restart
+  - Verify GitHub rename and commit scoped changes

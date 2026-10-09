@@ -98,22 +98,32 @@ def security_settings(cipher: CredentialCipher | None = None) -> dict[str, str]:
 def default_master_key_path(database_url: str) -> Path:
     if database_url.startswith("sqlite:///"):
         db_path = Path(database_url[len("sqlite:///") :])
-        return db_path.parent / "netwatch_master.key"
-    return Path("data/netwatch_master.key")
+        directory = db_path.parent
+    else:
+        directory = Path("data")
+    canonical = directory / "watch.me_master.key"
+    legacy = directory / "netwatch_master.key"
+    if canonical.exists() or not legacy.exists():
+        return canonical
+    return legacy
 
 
 def _load_key_material(database_url: str) -> tuple[bytes, str]:
-    env_key = os.getenv("NETWATCH_MASTER_KEY", "").strip()
-    if env_key:
-        return env_key.encode("utf-8"), "env:NETWATCH_MASTER_KEY"
+    # Explicit legacy aliases remain available, but canonical settings win.
+    for prefix in ("WATCH_ME", "NETWATCH"):
+        key_variable = f"{prefix}_MASTER_KEY"
+        env_key = os.getenv(key_variable, "").strip()
+        if env_key:
+            return env_key.encode("utf-8"), f"env:{key_variable}"
 
-    env_file = os.getenv("NETWATCH_MASTER_KEY_FILE", "").strip()
-    if env_file:
-        path = Path(env_file).expanduser()
-        try:
-            return path.read_bytes().strip(), f"file:{path}"
-        except OSError as exc:
-            raise CredentialEncryptionError(f"Unable to read NETWATCH_MASTER_KEY_FILE: {path}") from exc
+        file_variable = f"{prefix}_MASTER_KEY_FILE"
+        env_file = os.getenv(file_variable, "").strip()
+        if env_file:
+            path = Path(env_file).expanduser()
+            try:
+                return path.read_bytes().strip(), f"file:{path}"
+            except OSError as exc:
+                raise CredentialEncryptionError(f"Unable to read {file_variable}: {path}") from exc
 
     path = default_master_key_path(database_url)
     if path.exists():

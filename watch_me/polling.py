@@ -5,7 +5,7 @@ from typing import Any, Awaitable, Callable
 
 from .smc import SmcSourceConfig, discover_smc, smc_config_from_record
 from .snmp_live import SnmpSeedConfig, discover_seed, discover_seed_metrics
-from .state import NetWatchState
+from .state import WatchMeState
 
 PublishCallback = Callable[[dict[str, Any]], Awaitable[None]]
 SOURCE_DISCOVERY_CONCURRENCY = 4
@@ -66,7 +66,7 @@ def seed_config_from_record(record: dict[str, Any]) -> SnmpSeedConfig:
 
 
 def load_seed_configs(
-    state: NetWatchState,
+    state: WatchMeState,
     target: dict[str, SnmpSeedConfig] | None = None,
 ) -> dict[str, SnmpSeedConfig]:
     loaded: dict[str, SnmpSeedConfig] = {}
@@ -82,7 +82,7 @@ def load_seed_configs(
     return loaded
 
 
-def load_smc_configs(state: NetWatchState) -> dict[str, SmcSourceConfig]:
+def load_smc_configs(state: WatchMeState) -> dict[str, SmcSourceConfig]:
     loaded: dict[str, SmcSourceConfig] = {}
     for record in state.smc_sources:
         try:
@@ -94,7 +94,7 @@ def load_smc_configs(state: NetWatchState) -> dict[str, SmcSourceConfig]:
 
 
 async def poll_live_seeds(
-    state: NetWatchState,
+    state: WatchMeState,
     source: str,
     seed_configs: dict[str, SnmpSeedConfig] | None = None,
     publish: PublishCallback | None = None,
@@ -216,7 +216,7 @@ async def poll_live_seeds(
 
 
 async def poll_live_metrics(
-    state: NetWatchState,
+    state: WatchMeState,
     source: str,
     seed_configs: dict[str, SnmpSeedConfig] | None = None,
     publish: PublishCallback | None = None,

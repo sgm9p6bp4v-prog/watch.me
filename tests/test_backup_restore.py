@@ -2,27 +2,27 @@ from __future__ import annotations
 
 import sqlite3
 
-from netwatch_light.backup import create_backup, restore_backup
-from netwatch_light.state import NetWatchState
-from netwatch_light.storage import default_database_url
+from watch_me.backup import create_backup, restore_backup
+from watch_me.state import WatchMeState
+from watch_me.storage import default_database_url
 
 
 def test_backup_and_restore_roundtrip(tmp_path, monkeypatch):
-    monkeypatch.setenv("NETWATCH_MASTER_KEY", "backup-test-key")
+    monkeypatch.setenv("WATCH_ME_MASTER_KEY", "backup-test-key")
     root = tmp_path / "app"
     root.mkdir()
     (root / "config").mkdir()
     (root / "config" / "metric_catalog.yaml").write_text("version: 1\nmetrics: []\n", encoding="utf-8")
 
     db_url = default_database_url(root)
-    state = NetWatchState(root / "data" / "netwatch_state.json", db_url)
+    state = WatchMeState(root / "data" / "watch.me_state.json", db_url)
     state.events = [{"id": "event-1", "time": "12:00:00", "text": "backup fixture"}]
     state.persist()
 
     archive = create_backup(root, root / "backups")
     assert archive.exists()
 
-    db_path = root / "data" / "netwatch.db"
+    db_path = root / "data" / "watch.me.db"
     db_path.unlink()
     restored = restore_backup(root, archive, force=True)
 
@@ -33,10 +33,10 @@ def test_backup_and_restore_roundtrip(tmp_path, monkeypatch):
 
 
 def test_restore_rejects_overwrite_without_force(tmp_path, monkeypatch):
-    monkeypatch.setenv("NETWATCH_MASTER_KEY", "backup-test-key")
+    monkeypatch.setenv("WATCH_ME_MASTER_KEY", "backup-test-key")
     root = tmp_path / "app"
     root.mkdir()
-    state = NetWatchState(root / "data" / "netwatch_state.json", default_database_url(root))
+    state = WatchMeState(root / "data" / "watch.me_state.json", default_database_url(root))
     state.persist()
     archive = create_backup(root, root / "backups")
 

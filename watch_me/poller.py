@@ -6,17 +6,20 @@ from pathlib import Path
 import time
 from typing import Any
 
+from .poller_service import poller_lock
 from .polling import load_seed_configs, poll_live_metrics, poll_live_seeds
-from .state import NetWatchState
+from .state import WatchMeState
 from .storage import default_database_url
 
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-STATE_PATH = ROOT_DIR / "data" / "netwatch_state.json"
+STATE_PATH = ROOT_DIR / "data" / "watch.me_state.json"
+if not STATE_PATH.exists() and (ROOT_DIR / "data" / "netwatch_state.json").exists():
+    STATE_PATH = ROOT_DIR / "data" / "netwatch_state.json"
 DATABASE_URL = default_database_url(ROOT_DIR)
 
 
-def _poll_interval_seconds(state: NetWatchState) -> int:
+def _poll_interval_seconds(state: WatchMeState) -> int:
     polling = state.settings.get("polling", {})
     try:
         return max(5, min(3600, int(polling.get("backend_interval_seconds") or 30)))
@@ -24,7 +27,7 @@ def _poll_interval_seconds(state: NetWatchState) -> int:
         return 30
 
 
-def _inventory_interval_seconds(state: NetWatchState) -> int:
+def _inventory_interval_seconds(state: WatchMeState) -> int:
     polling = state.settings.get("polling", {})
     try:
         return max(60, min(86400, int(polling.get("inventory_minutes") or 15) * 60))
@@ -32,7 +35,7 @@ def _inventory_interval_seconds(state: NetWatchState) -> int:
         return 15 * 60
 
 
-async def _keep_polling_heartbeat(state: NetWatchState, pid: int, stop: asyncio.Event) -> None:
+async def _keep_polling_heartbeat(state: WatchMeState, pid: int, stop: asyncio.Event) -> None:
     while not stop.is_set():
         try:
             await asyncio.wait_for(stop.wait(), timeout=10)
@@ -41,14 +44,14 @@ async def _keep_polling_heartbeat(state: NetWatchState, pid: int, stop: asyncio.
 
 
 async def run_poller() -> None:
-    state = NetWatchState(STATE_PATH, DATABASE_URL, load_history=False)
+    state = WatchMeState(STATE_PATH, DATABASE_URL, load_history=False)
     recovered_runs = state.recover_interrupted_poll_runs()
     seed_configs = load_seed_configs(state)
     next_poll_at = 0.0
     next_inventory_at = time.time() + _inventory_interval_seconds(state)
     last_heartbeat_at = 0.0
     pid = os.getpid()
-    print(f"NetWatch poller started pid={pid} storage={state.storage_backend}", flush=True)
+    print(f"watch.me poller started pid={pid} storage={state.storage_backend}", flush=True)
     if recovered_runs:
         print(f"Recovered {recovered_runs} interrupted poll run(s)", flush=True)
 
@@ -114,14 +117,18 @@ async def run_poller() -> None:
     finally:
         state.reload()
         state.update_external_poller_status("stopped", pid)
-        print("NetWatch poller stopped", flush=True)
+        print("watch.me poller stopped", flush=True)
 
 
 def main() -> None:
-    try:
-        asyncio.run(run_poller())
-    except KeyboardInterrupt:
-        pass
+    with poller_lock(ROOT_DIR / "data" / "watch.me.poller.lock") as acquired:
+        if not acquired:
+            print("watch.me poller already running; skipping duplicate startup", flush=True)
+            return
+        try:
+            asyncio.run(run_poller())
+        except KeyboardInterrupt:
+            pass
 
 
 if __name__ == "__main__":

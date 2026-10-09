@@ -1,4 +1,4 @@
-"""initial netwatch persistence schema
+"""initial watch.me persistence schema
 
 Revision ID: 0001_initial_schema
 Revises:
@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from alembic import op
 
-from netwatch_light.storage import metadata
+from watch_me.storage import metadata
 
 
 revision = "0001_initial_schema"

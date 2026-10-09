@@ -7,7 +7,7 @@ from pathlib import Path
 from alembic import context
 from sqlalchemy import engine_from_config, pool
 
-from netwatch_light.storage import default_database_url, metadata
+from watch_me.storage import default_database_url, metadata
 
 
 config = context.config

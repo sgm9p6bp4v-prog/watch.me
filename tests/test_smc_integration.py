@@ -3,10 +3,10 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 
-from netwatch_light import polling, snmp_live
-from netwatch_light.smc import SmcSourceConfig, discover_smc
-from netwatch_light.snmp_live import SnmpSeedConfig
-from netwatch_light.state import NetWatchState
+from watch_me import polling, snmp_live
+from watch_me.smc import SmcSourceConfig, discover_smc
+from watch_me.snmp_live import SnmpSeedConfig
+from watch_me.state import WatchMeState
 
 
 SMC_RESPONSES = {
@@ -57,7 +57,7 @@ def test_smc_discovery_builds_one_chassis_with_physical_nics():
 
 
 def test_smc_import_reconciles_lldp_candidates_to_distinct_nics_and_propagates_traffic():
-    state = NetWatchState()
+    state = WatchMeState()
     switch = {
         "id": "switch-vx2",
         "name": "S3900_VX2_Case_A",
@@ -149,16 +149,16 @@ def test_smc_import_reconciles_lldp_candidates_to_distinct_nics_and_propagates_t
 
 
 def test_smc_source_and_chassis_persist_in_database(tmp_path, monkeypatch):
-    monkeypatch.setenv("NETWATCH_MASTER_KEY", "smc-test-master-key")
-    db_path = tmp_path / "netwatch.db"
+    monkeypatch.setenv("WATCH_ME_MASTER_KEY", "smc-test-master-key")
+    db_path = tmp_path / "watch.me.db"
     db_url = f"sqlite:///{db_path}"
-    state = NetWatchState(tmp_path / "state.json", db_url)
+    state = WatchMeState(tmp_path / "state.json", db_url)
     discovery = _smc_discovery()
 
     state.register_smc_source(discovery["source"])
     state.import_smc_discovery(discovery, discovery["source"]["key"])
 
-    reloaded = NetWatchState(tmp_path / "state.json", db_url)
+    reloaded = WatchMeState(tmp_path / "state.json", db_url)
     assert reloaded.smc_sources[0]["host"] == "192.168.0.156"
     assert next(device for device in reloaded.devices if device.get("device_type") == "media-server")["serial"] == "26545"
 
@@ -167,7 +167,7 @@ def test_smc_source_and_chassis_persist_in_database(tmp_path, monkeypatch):
 
 
 def test_smc_controller_ip_does_not_absorb_an_unrelated_endpoint():
-    state = NetWatchState()
+    state = WatchMeState()
     media_server = _smc_discovery()["device"]
     endpoint = {
         "id": "endpoint-unrelated",
@@ -188,7 +188,7 @@ def test_smc_controller_ip_does_not_absorb_an_unrelated_endpoint():
 
 
 def test_polling_policy_stays_automatic_at_thirty_seconds():
-    state = NetWatchState()
+    state = WatchMeState()
 
     result = state.set_backend_polling(False, 900)
     polling_settings = result["snapshot"]["settings"]["polling"]
@@ -198,7 +198,7 @@ def test_polling_policy_stays_automatic_at_thirty_seconds():
 
 
 def test_deferred_persistence_collapses_repeated_writes():
-    state = NetWatchState()
+    state = WatchMeState()
     writes = []
 
     class RecordingStore:
@@ -215,19 +215,19 @@ def test_deferred_persistence_collapses_repeated_writes():
 
 
 def test_poll_runtime_and_run_survive_unrelated_snapshot_writes(tmp_path, monkeypatch):
-    monkeypatch.setenv("NETWATCH_MASTER_KEY", "poll-runtime-test-key")
-    db_url = f"sqlite:///{tmp_path / 'netwatch.db'}"
-    state = NetWatchState(tmp_path / "state.json", db_url)
+    monkeypatch.setenv("WATCH_ME_MASTER_KEY", "poll-runtime-test-key")
+    db_url = f"sqlite:///{tmp_path / 'watch.me.db'}"
+    state = WatchMeState(tmp_path / "state.json", db_url)
     state.persist()
 
     run_id = state.start_poll_run("scheduled poll", seed_count=3)
     state.update_external_poller_status("polling", pid=4321)
 
-    unrelated_writer = NetWatchState(tmp_path / "state.json", db_url)
+    unrelated_writer = WatchMeState(tmp_path / "state.json", db_url)
     unrelated_writer.events.insert(0, {"id": "ui-write", "time": "12:00:00", "text": "UI state saved"})
     unrelated_writer.persist()
 
-    reloaded = NetWatchState(tmp_path / "state.json", db_url)
+    reloaded = WatchMeState(tmp_path / "state.json", db_url)
     active_run = next(run for run in reloaded.poll_runs if run["id"] == run_id)
     assert active_run["source"] == "scheduled poll"
     assert active_run["status"] == "running"
@@ -235,23 +235,23 @@ def test_poll_runtime_and_run_survive_unrelated_snapshot_writes(tmp_path, monkey
     assert reloaded.settings["polling"]["external_poller_pid"] == 4321
 
     reloaded.finish_poll_run(run_id, "succeeded", successes=3)
-    final_state = NetWatchState(tmp_path / "state.json", db_url)
+    final_state = WatchMeState(tmp_path / "state.json", db_url)
     finished_run = next(run for run in final_state.poll_runs if run["id"] == run_id)
     assert finished_run["status"] == "succeeded"
     assert finished_run["duration_ms"] is not None
 
 
 def test_interrupted_poll_runs_are_closed_on_poller_restart(tmp_path, monkeypatch):
-    monkeypatch.setenv("NETWATCH_MASTER_KEY", "poll-recovery-test-key")
-    db_url = f"sqlite:///{tmp_path / 'netwatch.db'}"
-    state = NetWatchState(tmp_path / "state.json", db_url)
+    monkeypatch.setenv("WATCH_ME_MASTER_KEY", "poll-recovery-test-key")
+    db_url = f"sqlite:///{tmp_path / 'watch.me.db'}"
+    state = WatchMeState(tmp_path / "state.json", db_url)
     state.persist()
     run_id = state.start_poll_run("scheduled metrics", seed_count=2)
 
-    restarted = NetWatchState(tmp_path / "state.json", db_url, load_history=False)
+    restarted = WatchMeState(tmp_path / "state.json", db_url, load_history=False)
     assert restarted.recover_interrupted_poll_runs() == 1
 
-    final_state = NetWatchState(tmp_path / "state.json", db_url, load_history=False)
+    final_state = WatchMeState(tmp_path / "state.json", db_url, load_history=False)
     recovered = next(run for run in final_state.poll_runs if run["id"] == run_id)
     assert recovered["status"] == "failed"
     assert recovered["finished_at"]
@@ -259,7 +259,7 @@ def test_interrupted_poll_runs_are_closed_on_poller_restart(tmp_path, monkeypatc
 
 
 def test_poll_cycle_discovers_multiple_sources_concurrently(monkeypatch):
-    state = NetWatchState()
+    state = WatchMeState()
     state.smc_sources = []
     active = 0
     peak = 0
@@ -323,7 +323,7 @@ def test_fast_snmp_discovery_uses_hc_counters_with_32_bit_fallback(monkeypatch):
 
 
 def test_fast_metrics_update_existing_inventory_without_replacing_it():
-    state = NetWatchState()
+    state = WatchMeState()
     state.devices = [
         {
             "id": "switch-1",
@@ -393,9 +393,9 @@ def test_fast_metrics_update_existing_inventory_without_replacing_it():
 
 
 def test_database_history_is_incremental_and_not_embedded_in_snapshot(tmp_path, monkeypatch):
-    monkeypatch.setenv("NETWATCH_MASTER_KEY", "history-storage-test-key")
-    db_path = tmp_path / "netwatch.db"
-    state = NetWatchState(tmp_path / "state.json", f"sqlite:///{db_path}")
+    monkeypatch.setenv("WATCH_ME_MASTER_KEY", "history-storage-test-key")
+    db_path = tmp_path / "watch.me.db"
+    state = WatchMeState(tmp_path / "state.json", f"sqlite:///{db_path}")
     state.devices = [
         {
             "id": "switch-1",
@@ -426,5 +426,5 @@ def test_database_history_is_incremental_and_not_embedded_in_snapshot(tmp_path, 
             "select json_type(payload, '$.interface_history') from app_state where key = 'snapshot'"
         ).fetchone()[0] is None
 
-    reloaded = NetWatchState(tmp_path / "state.json", f"sqlite:///{db_path}")
+    reloaded = WatchMeState(tmp_path / "state.json", f"sqlite:///{db_path}")
     assert len(reloaded.interface_history["switch-1::switch-1-if-1"]) == 1

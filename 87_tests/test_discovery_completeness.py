@@ -5,8 +5,8 @@ import asyncio
 import pytest
 from pysnmp.proto.rfc1905 import EndOfMibView, NoSuchInstance, NoSuchObject
 
-from netwatch_light import snmp_live
-from netwatch_light.state import NetWatchState
+from watch_me import snmp_live
+from watch_me.state import WatchMeState
 from copy import deepcopy
 
 
@@ -379,7 +379,7 @@ def _link(seed, target, port=1):
 
 
 def _state(status="observed"):
-    state = NetWatchState()
+    state = WatchMeState()
     seed, endpoint = _seed(), _endpoint(status=status)
     state.devices = [seed, endpoint]
     state.links = [_link(seed, endpoint)]
@@ -530,7 +530,7 @@ def test_orphan_aging_and_failure_counts_survive_server_reload(tmp_path):
     state.links = []
     state._prune_unlinked_observed_endpoints("192.0.2.1:161")
     state.mark_live_poll_failed("timeout", "192.0.2.1:161")
-    reloaded = NetWatchState(path)
+    reloaded = WatchMeState(path)
     assert reloaded.devices[1]["missing_inventory_polls"] == 1
     assert reloaded.seeds[0]["consecutive_failures"] == 1
     for _ in range(2):
@@ -560,7 +560,7 @@ def test_description_is_not_matched_to_one_known_mac_on_a_shared_port():
 
 def test_database_persists_confirmation_and_retirement_state(tmp_path):
     state = _state()
-    from netwatch_light.storage import DatabaseStore
+    from watch_me.storage import DatabaseStore
 
     url = "sqlite:///" + str(tmp_path / "test.db")
     state.store = DatabaseStore(url)
@@ -568,7 +568,7 @@ def test_database_persists_confirmation_and_retirement_state(tmp_path):
     seed = deepcopy(state.devices[0])
     state.mark_live_poll_failed("timeout", seed["seed_key"])
     state.import_live_discovery(_inventory(seed), seed["seed_key"], record_history=False)
-    reloaded = NetWatchState(database_url=url, load_history=False)
+    reloaded = WatchMeState(database_url=url, load_history=False)
     assert reloaded.links[0]["needs_confirmation"] is True
     assert reloaded.links[0]["missing_polls"] == 1
     assert reloaded.seeds[0]["consecutive_failures"] == 0
@@ -576,7 +576,7 @@ def test_database_persists_confirmation_and_retirement_state(tmp_path):
 
 
 def test_polling_keeps_known_macs_and_reports_incomplete_topology(monkeypatch):
-    from netwatch_light import polling
+    from watch_me import polling
 
     state = _state()
     seed = deepcopy(state.devices[0])

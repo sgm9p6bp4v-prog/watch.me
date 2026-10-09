@@ -10,6 +10,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .poller_service import PollerSupervisor
 from .polling import (
     load_seed_configs,
     poll_live_seeds,
@@ -19,17 +20,20 @@ from .polling import (
 )
 from .smc import SmcSourceConfig, discover_smc
 from .snmp_live import SnmpSeedConfig, discover_seed
-from .state import NetWatchState
+from .state import WatchMeState
 from .storage import default_database_url
 
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 WEB_DIR = ROOT_DIR / "web"
-STATE_PATH = ROOT_DIR / "data" / "netwatch_state.json"
+STATE_PATH = ROOT_DIR / "data" / "watch.me_state.json"
+if not STATE_PATH.exists() and (ROOT_DIR / "data" / "netwatch_state.json").exists():
+    STATE_PATH = ROOT_DIR / "data" / "netwatch_state.json"
 DATABASE_URL = default_database_url(ROOT_DIR)
 
-app = FastAPI(title="NetWatch Light", version="0.1.0")
-state = NetWatchState(STATE_PATH, DATABASE_URL)
+app = FastAPI(title="watch.me", version="0.1.0")
+state = WatchMeState(STATE_PATH, DATABASE_URL)
+poller_supervisor = PollerSupervisor(state, ROOT_DIR)
 subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
 seed_configs: dict[str, SnmpSeedConfig] = {}
 poll_lock = asyncio.Lock()
@@ -107,17 +111,18 @@ def load_persisted_seed_configs() -> int:
 async def startup() -> None:
     state.reload()
     load_persisted_seed_configs()
+    await poller_supervisor.start()
 
 
 @app.on_event("shutdown")
 async def shutdown() -> None:
-    return None
+    await poller_supervisor.stop()
 
 
 @app.get("/api/health")
 async def health() -> dict[str, Any]:
     state.reload()
-    return {"status": "ok", "service": "netwatch-light", "storage": state.storage_backend}
+    return {"status": "ok", "service": "watch.me", "storage": state.storage_backend}
 
 
 @app.get("/api/snapshot")
@@ -334,6 +339,14 @@ async def events_socket(websocket: WebSocket) -> None:
 
 
 app.mount("/assets", StaticFiles(directory=WEB_DIR), name="assets")
+
+
+@app.get("/preview/network-test", include_in_schema=False)
+async def network_test_preview() -> FileResponse:
+    return FileResponse(
+        Path(__file__).with_name("previews") / "network-test.html",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.get("/")

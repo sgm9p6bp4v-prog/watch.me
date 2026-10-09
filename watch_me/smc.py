@@ -158,7 +158,7 @@ def _network_fetcher(config: SmcSourceConfig) -> JsonFetcher:
 
 
 def _fetch_json(url: str, timeout_seconds: float) -> Any:
-    request = Request(url, headers={"Accept": "application/json", "User-Agent": "NetWatch-Light/0.1"})
+    request = Request(url, headers={"Accept": "application/json", "User-Agent": "watch.me/0.1"})
     try:
         with urlopen(request, timeout=timeout_seconds) as response:
             payload = response.read()
