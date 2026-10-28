@@ -1,5 +1,5 @@
 sprint: watch-me-mvp-validation
-status: implementing
+status: complete
 objective: Make port alert selection persistent, diagnose inventory source .165, and prepare non-disruptive MVP acceptance checks.
 branch: codex/seed-endpoint-layout
 baseline_commit: cf530e6
@@ -26,15 +26,20 @@ checks:
   inventory_165: transport_verified_fdb_consistency_partial
   isolated_fault_tests: verified
   live_disruptive_tests: not_run_requires_new_port_and_window
-  regressions_and_review: regressions_green_independent_review_pending
-next_actions:
-  - Complete independent review and final local restart/preservation checks.
-  - Keep the physical failure and multi-day soak tests explicitly outstanding.
+  regressions_and_review: verified_no_actionable_P1_P2_in_independent_scoped_review
+  runtime_restart: verified_loopback_server_and_managed_poller_alive_preferences_preserved
+next_actions: []
+residual_acceptance:
+  - Physical failure/reboot tests require a fresh explicit maintenance window; not run.
+  - 48-72-hour continuous observation has not been completed.
+  - HOLD-WATCH-ME-FDB-165 remains OPEN; transport timeout was verified resolved separately.
 evidence:
   python: 432 passed
   javascript: 85 passed, zero skipped; browser fixture screenshots under /private/tmp/watch-me-mvp-proof.
   source_165: 47/47 OIDs twice; actual collector 31/31 metric interfaces in 3.58/3.53 seconds, no timeout, FDB consistency partial.
   preservation: 14 managed device IDs, SNMP interface IDs, 74 coordinate pairs, labels and 12 encrypted credential records preserved.
+  restart: API PID 72950, managed poller PID 72955, 127.0.0.1:5173; port preferences preserved across restart.
+  final_live: Three metric cycles ended at 11:33:23, 11:33:53 and 11:34:25 UTC with 14 successes and zero failures; partial quality remains explicit.
   report: 90_reports/watch-me-mvp-validation-2026-10-28.md
 resume_2026_10_28:
   - Recovered interrupted backend/frontend/diagnostic work; no new tests had been saved.

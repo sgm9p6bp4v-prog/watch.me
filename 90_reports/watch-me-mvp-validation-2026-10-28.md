@@ -111,6 +111,30 @@ adapter IDs are stable and the source-reported change was not overwritten.
 Live port choices changed through the UI during verification and were preserved,
 not reset to the initially empty override dictionary. DB integrity_check: `ok`.
 
+Final restart verified: API PID 72950, automatically managed poller PID 72955,
+listening only on `127.0.0.1:5173`. The script compared port choices immediately
+before and after restart: unchanged. Further UI changes were left intact.
+Three subsequent metric cycles finished at 11:33:23, 11:33:53 and 11:34:25 UTC:
+14 successes / zero failures, durations 9.10/8.74/8.94 seconds, roughly 30-second
+cadence. At 11:34:34 UTC the API answered in 0.58 seconds; `.165` was up with
+31 interfaces and complete metrics; topology was still partial. There were 337
+interfaces with a current input rate and 37,696 retained interface samples.
+These are point-in-time observations, not a promise of uninterrupted monitoring.
+
+The old API shutdown canceled two outstanding tasks after its 15-second graceful
+timeout, then completed and stopped its poller. The new worker started normally;
+no preference loss was observed. This local restart is not a switch reboot or
+a clean-machine recovery test.
+
+Independent read-only review of `cf530e6..3ba6055` found no actionable P1/P2
+within the reviewed MVP changes. The reviewer did not independently repeat
+browser/restart tests; those were run by the implementing session. This is not
+a claim that every part of the app has no remaining defects.
+
+Scoped MVP work is complete. The manifest's earlier `watch-me-rebrand` reference
+was restored without declaring that separate earlier sprint complete. Commits
+remain local; no GitHub push was performed in this phase.
+
 No physical outage/reboot test, multi-day soak test, off-Mac recovery, new
 installation, external alert delivery or OS-level server autostart is claimed.
 The practical next steps and acceptance criteria are in
