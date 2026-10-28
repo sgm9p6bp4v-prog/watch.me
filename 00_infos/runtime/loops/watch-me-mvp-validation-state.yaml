@@ -32,3 +32,8 @@ next_actions:
   - Isolate .165 collection deadlines and preserve partial evidence.
   - Verify regressions, browser controls, restart and database preservation.
   - Record live test prerequisites and limits without claiming a soak test has completed.
+resume_2026_10_28:
+  - Recovered interrupted backend/frontend/diagnostic work; no new tests had been saved.
+  - User reports the physical fault affecting .165 is repaired; verify with read-only probes.
+  - Previous trunk-interruption permission was for 2026-10-09 and is not renewed.
+  - Server was not listening on port 5173 when this session resumed.

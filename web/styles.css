@@ -1833,6 +1833,51 @@ body:not(.presentation-mode) .presentation-shell {
   line-height: 1.18;
 }
 
+.device-interface-alerting {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  min-height: 28px;
+}
+
+.device-interface-alerting label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  cursor: pointer;
+}
+
+.device-interface-alerting input {
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: #147950;
+  cursor: inherit;
+}
+
+.device-interface-alerting input:focus-visible {
+  outline: 2px solid #147950;
+  outline-offset: 3px;
+}
+
+.device-interface-alerting label span {
+  color: #171717;
+  font-weight: 800;
+}
+
+.device-interface-alerting.is-pending label {
+  cursor: wait;
+  opacity: 0.65;
+}
+
+.device-interface-alerting.is-error .device-interface-alerting-status {
+  color: #d82c45;
+}
+
 .device-interface-state {
   justify-self: end;
   border-radius: 999px;

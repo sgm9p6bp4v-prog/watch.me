@@ -372,6 +372,7 @@ class WatchMeState:
                 "interface_error_rate": 1,
                 "interface_discard_rate": 1,
             },
+            "port_alerting": {},
             "metrics": metric_catalog_summary(self.metric_catalog_details),
             "security": security_settings(self.store.credential_cipher if self.store else None),
         }
@@ -552,9 +553,17 @@ class WatchMeState:
                     raise
 
     def snapshot(self) -> dict[str, Any]:
+        devices = deepcopy(self.devices)
+        for device in devices:
+            configurable = self._supports_port_alerting(device)
+            overrides = self.settings.get("port_alerting", {}).get(device["id"], {})
+            for interface in device.get("interfaces", []):
+                if configurable:
+                    interface["alerting_enabled"] = self._interface_alerting_enabled(device, interface)
+                    interface["alerting_configured"] = interface["id"] in overrides
         return {
             "mode": self.mode,
-            "devices": deepcopy(self.devices),
+            "devices": devices,
             "links": deepcopy(self.links),
             "alerts": deepcopy(self.alerts),
             "events": deepcopy(self.events),
@@ -717,7 +726,7 @@ class WatchMeState:
         topology: dict[str, Any],
     ) -> list[dict[str, Any]]:
         problems: list[dict[str, Any]] = []
-        active_alerts = [alert for alert in self.alerts if alert.get("state") == "active"]
+        active_alerts = [alert for alert in self.alerts if alert.get("state") == "active" and not alert.get("suppressed")]
         if active_alerts:
             problems.append(
                 {
@@ -884,6 +893,7 @@ class WatchMeState:
         self.seeds = []
         self.seed_credentials = []
         self.smc_sources = []
+        self.settings["port_alerting"] = {}
         self.events = []
         event = self.add_event("Live mode enabled: mock devices cleared, waiting for SNMP seed")
         return {"event": event, "snapshot": self.snapshot()}
@@ -939,6 +949,35 @@ class WatchMeState:
         polling["backend_status"] = "enabled"
         event = self.add_event(f"Backend auto poll enabled: {AUTO_POLL_INTERVAL_SECONDS}s interval")
         return {"event": event, "snapshot": self.snapshot()}
+
+    @staticmethod
+    def _supports_port_alerting(device: dict[str, Any]) -> bool:
+        return bool(device.get("seed_key") and device.get("alerting_enabled")
+                    and not device.get("smc_source_key")
+                    and device.get("device_type") not in {"endpoint", "segment", "media-server"}
+                    and not str(device.get("id") or "").startswith("candidate-"))
+
+    def _interface_alerting_enabled(self, device: dict[str, Any], interface: dict[str, Any]) -> bool:
+        override = self.settings.get("port_alerting", {}).get(device["id"], {}).get(interface["id"])
+        return override if isinstance(override, bool) else interface.get("alerting_enabled") is not False
+
+    def set_interface_alerting(self, device_id: str, interface_id: str, enabled: bool) -> dict[str, Any]:
+        if not isinstance(enabled, bool):
+            raise ValueError("enabled must be a boolean")
+        device = self._device(device_id)
+        if device is None:
+            raise LookupError("Device not found")
+        interface = next((item for item in device.get("interfaces", []) if item.get("id") == interface_id), None)
+        if interface is None:
+            raise LookupError("Interface not found on this device")
+        if not self._supports_port_alerting(device):
+            raise ValueError("Port alerts can only be configured for managed SNMP seeds")
+        with self.deferred_persistence():
+            self.settings.setdefault("port_alerting", {}).setdefault(device_id, {})[interface_id] = enabled
+            self._sync_alerts_from_devices()
+            event = self.add_event(f"Port alerts {'enabled' if enabled else 'disabled'}: {device['name']} / {interface['name']}")
+        return {"interface_alerting": {"device_id": device_id, "interface_id": interface_id, "enabled": enabled},
+                "event": event, "snapshot": self.snapshot()}
 
     def start_poll_run(self, source: str, seed_count: int = 0) -> str:
         run_id = str(uuid4())
@@ -3040,6 +3079,8 @@ class WatchMeState:
                     }
                 )
             for interface in device.get("interfaces", []):
+                if not self._interface_alerting_enabled(device, interface):
+                    continue
                 if interface.get("admin_status") == "up" and interface.get("oper_status") not in {"up", "unknown", None}:
                     alerts.append(
                         {
@@ -3128,6 +3169,13 @@ class WatchMeState:
                 continue
             device = self._device(alert.get("device_id"))
             interface = next((item for item in (device or {}).get("interfaces", []) if item.get("id") == alert.get("interface_id")), None)
+            if device is not None and interface is not None and not self._interface_alerting_enabled(device, interface):
+                retained = deepcopy(alert)
+                retained.update(suppressed=True, suppression_reason="Port alerts disabled", quality="excluded")
+                if not alert.get("suppressed"):
+                    self._alert_transition(retained, retained["state"], "port alerting disabled; condition not resolved")
+                next_alerts.append(retained)
+                continue
             observable = bool(device and device.get("status") == "up")
             if alert.get("interface_id") and interface is None:
                 observable = False
@@ -3141,11 +3189,15 @@ class WatchMeState:
                     observable = observable and interface.get("admin_status") not in {"unknown", None}
             if not observable:
                 retained = deepcopy(alert)
+                retained.pop("suppressed", None)
+                retained.pop("suppression_reason", None)
                 retained["quality"] = "stale"
                 next_alerts.append(retained)
                 continue
             if alert.get("state") != "resolved":
                 resolved = deepcopy(alert)
+                resolved.pop("suppressed", None)
+                resolved.pop("suppression_reason", None)
                 resolved["state"] = "resolved"
                 resolved["resolved_at"] = now_iso()
                 self._alert_transition(resolved, "resolved", "condition no longer present")

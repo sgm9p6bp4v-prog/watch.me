@@ -407,6 +407,9 @@ async def _walk_table(
     max_rows: int | None = MANDATORY_MAX_ROWS,
     snmp_engine: SnmpEngine | None = None,
     transport_target: UdpTransportTarget | None = None,
+    *,
+    table_timeout: float | None = None,
+    max_repetitions: int = 25,
 ) -> dict[str, Any]:
     rows: dict[str, Any] = {}
     observations: dict[str, tuple[float, float]] = {}
@@ -414,14 +417,14 @@ async def _walk_table(
     engine = SnmpEngine() if owned_engine else snmp_engine
     walk = None
     try:
-        async with asyncio.timeout(MANDATORY_TABLE_TIMEOUT):
+        async with asyncio.timeout(MANDATORY_TABLE_TIMEOUT if table_timeout is None else table_timeout):
             walk = bulk_walk_cmd(
                 engine,
                 _auth_data(config),
                 transport_target if transport_target is not None else await _target(config),
                 ContextData(),
                 0,
-                25,
+                max_repetitions,
                 ObjectType(ObjectIdentity(base_oid)),
                 lexicographicMode=False,
             )

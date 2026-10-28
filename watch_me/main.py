@@ -8,7 +8,7 @@ from fastapi import FastAPI, HTTPException, Response, WebSocket, WebSocketDiscon
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 
 from .poller_service import PollerSupervisor
 from .polling import (
@@ -89,6 +89,12 @@ class DeviceLabelRequest(BaseModel):
     device_id: str = Field(min_length=1, max_length=200)
     name: str = Field(default="", max_length=160)
     description: str = Field(default="", max_length=400)
+
+
+class InterfaceAlertingRequest(BaseModel):
+    device_id: str = Field(min_length=1, max_length=200)
+    interface_id: str = Field(min_length=1, max_length=240)
+    enabled: StrictBool
 
 app.add_middleware(
     CORSMiddleware,
@@ -213,6 +219,19 @@ async def save_topology_layout(payload: TopologyLayoutRequest) -> dict[str, Any]
         {device_id: point.model_dump() for device_id, point in payload.layouts.items()}
     )
     await publish({"type": "topology.layout.saved", "event": result["event"]})
+    return result
+
+
+@app.post("/api/interface-alerting")
+async def update_interface_alerting(payload: InterfaceAlertingRequest) -> dict[str, Any]:
+    state.reload()
+    try:
+        result = state.set_interface_alerting(payload.device_id, payload.interface_id, payload.enabled)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await publish({"type": "interface.alerting.updated", "event": result["event"]})
     return result
 
 

@@ -42,6 +42,7 @@ const appState = {
   selectedDeviceIndex: 0,
   monitorViewMode: readBrandedPreference("localStorage", "watch.me.monitorViewMode", "netwatch.monitorViewMode") === "grid" ? "grid" : "carousel",
   monitorSearchQuery: "",
+  interfaceAlertingEdits: new Map(),
   deviceCarouselDrag: null,
   deviceCarouselSuppressClick: false,
   historyDeviceId: "",
@@ -1347,6 +1348,64 @@ function renderSmcDeviceFacts(device) {
   `;
 }
 
+function canConfigureInterfaceAlerting(device) {
+  return Boolean(device?.seed_key && device.alerting_enabled && !device.smc_source_key
+    && !["endpoint", "segment", "media-server"].includes(device.device_type));
+}
+
+function interfaceAlertingKey(deviceId, interfaceId) {
+  return JSON.stringify([String(deviceId), String(interfaceId)]);
+}
+
+function interfaceAlertingState(device, iface) {
+  const edit = appState.interfaceAlertingEdits.get(interfaceAlertingKey(device.id, iface.id));
+  return {
+    enabled: edit?.pending ? edit.enabled : iface.alerting_enabled !== false,
+    pending: Boolean(edit?.pending),
+    error: edit?.error || ""
+  };
+}
+
+function renderInterfaceAlertingControl(device, iface) {
+  if (!canConfigureInterfaceAlerting(device) || iface.id === undefined || iface.id === null) return "";
+  const state = interfaceAlertingState(device, iface);
+  return `<div class="device-interface-alerting${state.pending ? " is-pending" : state.error ? " is-error" : ""}" data-interface-alerting-control aria-busy="${state.pending}">
+    <label title="Port-specific alerts only. SNMP collection, history and device-unreachable alerts remain enabled.">
+      <input type="checkbox" data-interface-alerting data-device-id="${escapeHtml(device.id)}" data-interface-id="${escapeHtml(iface.id)}" aria-label="${escapeHtml(`Port alerts for ${iface.name || iface.if_descr || iface.id}`)}"${state.enabled ? " checked" : ""}${state.pending ? " disabled" : ""}>
+      <span>Port alerts</span>
+    </label>
+    <span class="device-interface-alerting-status" data-interface-alerting-status role="status" title="${escapeHtml(state.error)}">${state.pending ? "Saving..." : state.error ? "Save failed" : ""}</span>
+  </div>`;
+}
+
+function renderInterfaceAlertingSummary(device) {
+  if (!canConfigureInterfaceAlerting(device)) return "";
+  const interfaces = device.interfaces || [];
+  const enabled = interfaces.filter((iface) => interfaceAlertingState(device, iface).enabled).length;
+  return `<div class="device-fact"><span>Port alerts</span><strong>${enabled} / ${interfaces.length} enabled</strong></div>`;
+}
+
+async function saveInterfaceAlerting(deviceId, interfaceId, enabled) {
+  const device = getDevices().find((item) => String(item.id) === String(deviceId));
+  const iface = device?.interfaces?.find((item) => String(item.id) === String(interfaceId));
+  if (!canConfigureInterfaceAlerting(device) || !iface || typeof enabled !== "boolean") return;
+  const key = interfaceAlertingKey(device.id, iface.id);
+  if (appState.interfaceAlertingEdits.get(key)?.pending) return;
+  appState.interfaceAlertingEdits.set(key, { enabled, pending: true, error: "" });
+  renderPresentationDevices();
+  try {
+    const result = await apiPostJson("/api/interface-alerting", { device_id: device.id, interface_id: iface.id, enabled });
+    if (!result.snapshot) throw new Error("Missing snapshot in port-alert response");
+    appState.snapshot = result.snapshot;
+    appState.interfaceAlertingEdits.delete(key);
+    renderAll();
+  } catch (error) {
+    // The optimistic value lives outside the snapshot, so failure restores current truth.
+    appState.interfaceAlertingEdits.set(key, { pending: false, error: error.message || "Unable to save port alerts" });
+    renderPresentationDevices();
+  }
+}
+
 function renderPresentationDeviceInterfaces(device) {
   const interfaces = device.interfaces || [];
   if (interfaces.length === 0) {
@@ -1356,8 +1415,8 @@ function renderPresentationDeviceInterfaces(device) {
   return interfaces
     .map(
       (iface) => `
-        <li class="device-interface-item">
-          <div>
+        <li class="device-interface-item" data-monitor-interface-id="${escapeHtml(iface.id)}">
+          <div class="device-interface-details">
             <strong>${escapeHtml(iface.name || iface.if_descr || "Interface")}</strong>
             <span>${escapeHtml(iface.if_alias || iface.if_descr || "no alias")}</span>
             <span>${escapeHtml(formatInterfaceTraffic(iface, device))}</span>
@@ -1367,6 +1426,7 @@ function renderPresentationDeviceInterfaces(device) {
             <span>Error rate: ${escapeHtml(formatInterfaceRate(iface, "error"))} / Discard rate: ${escapeHtml(formatInterfaceRate(iface, "discard"))}</span>
           </div>
           <span class="device-interface-state ${escapeHtml(iface.oper_status || "unknown")}">${escapeHtml(iface.admin_status || "n/a")} / ${escapeHtml(iface.oper_status || "n/a")}</span>
+          ${renderInterfaceAlertingControl(device, iface)}
         </li>
       `
     )
@@ -1384,6 +1444,46 @@ function preserveMonitorForm(form) {
   });
 }
 
+function patchMonitorInterfaces(list, incoming) {
+  if (!incoming.querySelector("[data-monitor-interface-id]")) {
+    if (list.innerHTML !== incoming.innerHTML) list.innerHTML = incoming.innerHTML;
+    return;
+  }
+  const existing = new Map(Array.from(list.children, (row) => [row.dataset.monitorInterfaceId, row]));
+  Array.from(incoming.children).forEach((next, index) => {
+    const row = existing.get(next.dataset.monitorInterfaceId) || next;
+    if (row !== next) {
+      for (const selector of [".device-interface-details", ".device-interface-state"]) {
+        const currentPart = row.querySelector(selector);
+        const nextPart = next.querySelector(selector);
+        if (currentPart && nextPart) {
+          if (currentPart.innerHTML !== nextPart.innerHTML) currentPart.innerHTML = nextPart.innerHTML;
+          currentPart.className = nextPart.className;
+        }
+      }
+      const control = row.querySelector("[data-interface-alerting-control]");
+      const nextControl = next.querySelector("[data-interface-alerting-control]");
+      if (control && nextControl) {
+        const input = control.querySelector("[data-interface-alerting]");
+        const nextInput = nextControl.querySelector("[data-interface-alerting]");
+        input.checked = nextInput.checked;
+        input.disabled = nextInput.disabled;
+        input.setAttribute("aria-label", nextInput.getAttribute("aria-label"));
+        control.className = nextControl.className;
+        control.setAttribute("aria-busy", nextControl.getAttribute("aria-busy"));
+        const status = control.querySelector("[data-interface-alerting-status]");
+        const nextStatus = nextControl.querySelector("[data-interface-alerting-status]");
+        if (status.textContent !== nextStatus.textContent) status.textContent = nextStatus.textContent;
+        status.title = nextStatus.title;
+      } else if (control) control.remove();
+      else if (nextControl) row.append(nextControl);
+    }
+    existing.delete(next.dataset.monitorInterfaceId);
+    if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
+  });
+  existing.forEach((row) => row.remove());
+}
+
 function patchMonitorCard(card, incoming) {
   if (!incoming.dataset.deviceCardId) {
     if (card.innerHTML !== incoming.innerHTML) card.innerHTML = incoming.innerHTML;
@@ -1392,11 +1492,14 @@ function patchMonitorCard(card, incoming) {
   const scroll = card.querySelector(".device-card-scroll");
   const scrollTop = scroll?.scrollTop || 0;
   const scrollLeft = scroll?.scrollLeft || 0;
-  for (const selector of [".device-card-head", ".device-facts", ".device-interface-list", ".device-card-foot"]) {
+  for (const selector of [".device-card-head", ".device-facts", ".device-card-foot"]) {
     const current = card.querySelector(selector);
     const next = incoming.querySelector(selector);
     if (current && next && current.innerHTML !== next.innerHTML) current.innerHTML = next.innerHTML;
   }
+  const list = card.querySelector(".device-interface-list");
+  const nextList = incoming.querySelector(".device-interface-list");
+  if (list && nextList) patchMonitorInterfaces(list, nextList);
   const form = card.querySelector("[data-mac-label-form]");
   const nextForm = incoming.querySelector("[data-mac-label-form]");
   if (form && !preserveMonitorForm(form)) {
@@ -1523,6 +1626,7 @@ function renderPresentationDevices() {
               ${connectionFacts}
               ${device.device_type === "segment" ? `<div class="device-fact"><span>Observed MACs</span><strong>${observedMacList}${observedMacMore}</strong></div>` : ""}
               <div class="device-fact"><span>Interfaces</span><strong>${device.device_type === "media-server" ? `${interfaces.length} SMC adapters` : `${summary.operUp}/${interfaces.length} oper up`}</strong></div>
+              ${renderInterfaceAlertingSummary(device)}
               ${device.device_type === "media-server" ? renderSmcDeviceFacts(device) : ""}
               <div class="device-fact"><span>Traffic</span><strong>${trafficLabel}</strong></div>
               ${endpointTraffic?.shared_port ? `<div class="device-fact"><span>Switch-port aggregate / NOT individual endpoint traffic</span><strong>${escapeHtml(formatSwitchPortAggregate(getSwitchPortAggregate(null, device)))}</strong></div>` : ""}
@@ -1904,7 +2008,7 @@ function bindDeviceCarousel() {
   track.addEventListener("pointerdown", (event) => {
     if (appState.monitorViewMode !== "carousel") return;
     if (event.button !== 0) return;
-    if (event.target.closest("input, textarea, button, select, label, [data-mac-label-form]")) return;
+    if (event.target.closest("input, textarea, button, select, label, [data-mac-label-form], [data-interface-alerting-control]")) return;
     appState.deviceCarouselDrag = {
       pointerId: event.pointerId,
       startX: event.clientX,
@@ -1951,7 +2055,7 @@ function bindDeviceCarousel() {
   track.addEventListener("pointerup", finishDrag);
   track.addEventListener("pointercancel", finishDrag);
   track.addEventListener("click", (event) => {
-    if (event.target.closest("input, textarea, button, select, label, [data-mac-label-form]")) return;
+    if (event.target.closest("input, textarea, button, select, label, [data-mac-label-form], [data-interface-alerting-control]")) return;
     if (appState.deviceCarouselSuppressClick) {
       appState.deviceCarouselSuppressClick = false;
       return;
@@ -1962,6 +2066,12 @@ function bindDeviceCarousel() {
     setSelectedDeviceIndex(index);
     const deviceId = card.dataset.deviceCardId || getMonitorDevices()[index]?.id;
     if (deviceId) openDeviceHistory(deviceId);
+  });
+  track.addEventListener("change", async (event) => {
+    const input = event.target.closest("[data-interface-alerting]");
+    if (!input || !track.contains(input)) return;
+    event.stopPropagation();
+    await saveInterfaceAlerting(input.dataset.deviceId, input.dataset.interfaceId, input.checked);
   });
 }
 
