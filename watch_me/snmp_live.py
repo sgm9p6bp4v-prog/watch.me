@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from ipaddress import ip_address
+import math
 from pathlib import Path
 import re
 import shutil
@@ -143,6 +144,7 @@ NEIGHBOR_MAC_PATTERN = re.compile(r"(?<![0-9a-fA-F])(?:[0-9a-fA-F]{1,2}:){5}[0-9
 MANDATORY_TABLE_TIMEOUT = 8.0
 MANDATORY_COLLECTION_TIMEOUT = 30.0
 MANDATORY_MAX_ROWS = 4096
+MAX_BULK_REPETITIONS = 100
 
 
 @dataclass
@@ -411,6 +413,14 @@ async def _walk_table(
     table_timeout: float | None = None,
     max_repetitions: int = 25,
 ) -> dict[str, Any]:
+    if (table_timeout is not None and (isinstance(table_timeout, bool)
+            or not isinstance(table_timeout, (int, float)) or not math.isfinite(table_timeout)
+            or not 0 < table_timeout <= 120)):
+        raise ValueError("Invalid table timeout")
+    if type(max_repetitions) is not int or not 0 < max_repetitions <= MAX_BULK_REPETITIONS:
+        raise ValueError("Invalid bulk repetitions")
+    if max_rows is not None and (type(max_rows) is not int or not 0 < max_rows <= MANDATORY_MAX_ROWS):
+        raise ValueError("Invalid row limit")
     rows: dict[str, Any] = {}
     observations: dict[str, tuple[float, float]] = {}
     owned_engine = snmp_engine is None

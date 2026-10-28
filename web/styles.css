@@ -1878,6 +1878,28 @@ body:not(.presentation-mode) .presentation-shell {
   color: #d82c45;
 }
 
+.device-interface-alerting-status {
+  min-width: 70px;
+  min-height: 15px;
+}
+
+.dashboard-alert-excluded,
+.alert-excluded-group h3 {
+  color: #5f5f5f;
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.alert-excluded-group {
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+}
+
+.status-pill.excluded {
+  color: #555;
+  background: #e6e6e6;
+}
+
 .device-interface-state {
   justify-self: end;
   border-radius: 999px;

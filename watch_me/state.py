@@ -3169,7 +3169,12 @@ class WatchMeState:
                 continue
             device = self._device(alert.get("device_id"))
             interface = next((item for item in (device or {}).get("interfaces", []) if item.get("id") == alert.get("interface_id")), None)
-            if device is not None and interface is not None and not self._interface_alerting_enabled(device, interface):
+            override = self.settings.get("port_alerting", {}).get(alert.get("device_id"), {}).get(alert.get("interface_id"))
+            excluded = bool(alert.get("interface_id") and (
+                override is False
+                or device is not None and interface is not None and not self._interface_alerting_enabled(device, interface)
+            ))
+            if excluded:
                 retained = deepcopy(alert)
                 retained.update(suppressed=True, suppression_reason="Port alerts disabled", quality="excluded")
                 if not alert.get("suppressed"):
@@ -3199,6 +3204,7 @@ class WatchMeState:
                 resolved.pop("suppressed", None)
                 resolved.pop("suppression_reason", None)
                 resolved["state"] = "resolved"
+                resolved["quality"] = "observed"
                 resolved["resolved_at"] = now_iso()
                 self._alert_transition(resolved, "resolved", "condition no longer present")
                 resolved["detail"] = f"{resolved.get('detail', '')} (auto-resolved: condition no longer present)".strip()

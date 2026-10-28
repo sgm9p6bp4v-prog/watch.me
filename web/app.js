@@ -53,6 +53,10 @@ const appState = {
   historyRefreshTimer: null,
   historyRefreshError: "",
   snapshotRequest: null,
+  snapshotWriteGeneration: 0,
+  snapshotWritesPending: 0,
+  snapshotRefreshPending: false,
+  snapshotRetryTimer: null,
   snapshotRefreshTimer: null,
   initialViewReady: false,
   eventSocket: null,
@@ -580,10 +584,11 @@ function getDeviceById(id) {
 function getAlertCounts() {
   return appState.snapshot.alerts.reduce(
     (acc, alert) => {
-      acc[alert.state] += 1;
+      if (alert.suppressed) acc.excluded += 1;
+      else if (Object.hasOwn(acc, alert.state)) acc[alert.state] += 1;
       return acc;
     },
-    { active: 0, acknowledged: 0, resolved: 0 }
+    { active: 0, acknowledged: 0, resolved: 0, excluded: 0 }
   );
 }
 
@@ -607,23 +612,54 @@ async function apiPost(path) {
   return apiPostJson(path);
 }
 
-async function apiPostJson(path, body) {
-  const response = await fetch(path, {
-    method: "POST",
-    headers: body ? { "Content-Type": "application/json" } : {},
-    body: body ? JSON.stringify(body) : undefined
-  });
-  if (!response.ok) {
-    let detail = `${path} failed with ${response.status}`;
-    try {
-      const error = await response.json();
-      detail = error.detail || detail;
-    } catch {
-      detail = response.statusText || detail;
-    }
-    throw new Error(detail);
+const actionSnapshotRequests = new WeakMap();
+
+function queueSnapshotRefresh() {
+  appState.snapshotRefreshPending = true;
+  if (appState.snapshotWritesPending || appState.snapshotRequest || appState.snapshotRetryTimer !== null) return;
+  appState.snapshotRetryTimer = window.setTimeout(() => {
+    appState.snapshotRetryTimer = null;
+    loadSnapshot().catch(() => {});
+  }, 0);
+}
+
+function applyActionSnapshot(result) {
+  if (!result.snapshot) return false;
+  const request = actionSnapshotRequests.get(result);
+  if (request && (appState.snapshotWritesPending || request.generation !== appState.snapshotWriteGeneration || request.previous !== appState.snapshot)) {
+    queueSnapshotRefresh();
+    return false;
   }
-  return response.json();
+  appState.snapshot = result.snapshot;
+  return true;
+}
+
+async function apiPostJson(path, body) {
+  const request = { generation: ++appState.snapshotWriteGeneration, previous: appState.snapshot };
+  appState.snapshotWritesPending += 1;
+  try {
+    const response = await fetch(path, {
+      method: "POST",
+      headers: body ? { "Content-Type": "application/json" } : {},
+      body: body ? JSON.stringify(body) : undefined
+    });
+    if (!response.ok) {
+      let detail = `${path} failed with ${response.status}`;
+      try {
+        const error = await response.json();
+        detail = error.detail || detail;
+      } catch {
+        detail = response.statusText || detail;
+      }
+      throw new Error(detail);
+    }
+    const result = await response.json();
+    actionSnapshotRequests.set(result, request);
+    return result;
+  } finally {
+    appState.snapshotWritesPending -= 1;
+    if (appState.snapshotRefreshPending) queueSnapshotRefresh();
+  }
 }
 
 function isSavedMapLayout(layout) {
@@ -663,7 +699,7 @@ async function saveTopologyLayout() {
     apiPostJson("/api/topology/layout", { layouts })
   );
   const result = await topologyLayoutSaveQueue;
-  if (result.snapshot) appState.snapshot = result.snapshot;
+  applyActionSnapshot(result);
   if (appState.topologyLayoutMigrationPending) {
     window.localStorage?.setItem("watch.me.topologyLayoutVersion", TOPOLOGY_LAYOUT_VERSION);
     appState.topologyLayoutMigrationPending = false;
@@ -771,7 +807,8 @@ function renderDashboardOps() {
   const poll = ops.poll_health || {};
   const topology = ops.topology_evidence || {};
   const latest = ops.latest_data || {};
-  const problems = Array.isArray(ops.problems) ? ops.problems : null;
+  const problems = Array.isArray(ops.problems) ? ops.problems.filter((problem) => !problem.suppressed) : null;
+  const excluded = getAlertCounts().excluded;
   const lastRun = poll.last_run || appState.snapshot.runtime?.last_poll_run || {};
   const overdue = poll.progress_overdue === true || poll.status === "progress_overdue";
   const collectionStale = poll.collection_stale === true || poll.status === "collection_stale";
@@ -812,7 +849,7 @@ function renderDashboardOps() {
       label: "Problems",
       value: problems ? String(problems.length) : "unknown",
       status: problemStatus,
-      meta: problems?.[0]?.title || (problemStatus === "warning" ? "check poll/data status" : problems ? "no open problems" : "status unavailable"),
+      meta: `${problems?.[0]?.title || (problemStatus === "warning" ? "check poll/data status" : problems ? "no open problems" : "status unavailable")}${excluded ? ` / ${excluded} excluded alerts` : ""}`,
       detailHtml: `<ol class="ops-problem-list">${renderProblemRows(problems?.length === 0 && problemStatus === "warning"
         ? [{ severity: "warning", title: "Poll/data status", detail: "Incomplete or overdue observations" }] : problems)}</ol>`
     }
@@ -863,11 +900,23 @@ function setLiveSetupOpen(open, focusTarget = "seed") {
 
 function loadSnapshot() {
   if (appState.snapshotRequest) return appState.snapshotRequest;
+  if (appState.snapshotWritesPending) {
+    appState.snapshotRefreshPending = true;
+    return Promise.resolve();
+  }
+  appState.snapshotRefreshPending = false;
   const previous = appState.snapshot;
+  const generation = appState.snapshotWriteGeneration;
   const request = refreshGet("/api/snapshot").then((snapshot) => {
     // An action response applied during this GET is newer than its starting state.
-    if (appState.snapshot !== previous) return;
+    if (appState.snapshot !== previous || generation !== appState.snapshotWriteGeneration || appState.snapshotWritesPending) {
+      if (generation !== appState.snapshotWriteGeneration) appState.snapshotRefreshPending = true;
+      return;
+    }
     appState.snapshot = snapshot;
+    appState.interfaceAlertingEdits.forEach((edit, key) => {
+      if (edit.awaitingSnapshot && !edit.pending) appState.interfaceAlertingEdits.delete(key);
+    });
     const backendState = document.getElementById("backendState");
     if (backendState) backendState.textContent = "Snapshot received (measurement freshness is separate)";
     renderAll();
@@ -883,6 +932,7 @@ function loadSnapshot() {
     throw error;
   }).finally(() => {
     if (appState.snapshotRequest === request) appState.snapshotRequest = null;
+    if (appState.snapshotRefreshPending) queueSnapshotRefresh();
   });
   appState.snapshotRequest = request;
   return request;
@@ -899,7 +949,7 @@ function renderKpis() {
   const pendingLinks = appState.snapshot.links.filter((link) => link.status === "pending").length;
   const kpis = [
     { label: "Managed devices", value: `${up}/${managed.length}`, trend: `${warning} warning, ${down} down` },
-    { label: "Active alerts", value: counts.active, trend: `${counts.acknowledged} acknowledged` },
+    { label: "Active alerts", value: counts.active, trend: `${counts.acknowledged} acknowledged / ${counts.excluded} excluded` },
     { label: "LLDP links", value: appState.snapshot.links.length, trend: `${pendingLinks} pending` },
     { label: "Event stream", value: "WS", trend: document.getElementById("eventStreamState")?.textContent || "WebSocket pending" }
   ];
@@ -920,7 +970,8 @@ function renderKpis() {
 }
 
 function renderDashboardAlertDetail() {
-  const alerts = appState.snapshot.alerts;
+  const alerts = appState.snapshot.alerts.filter((alert) => !alert.suppressed && alert.state !== "resolved");
+  const excluded = getAlertCounts().excluded;
   const thresholdSummary = renderAlertRateThresholds();
   if (alerts.length === 0) {
     return `
@@ -930,7 +981,7 @@ function renderDashboardAlertDetail() {
           <strong>0</strong>
         </div>
         ${thresholdSummary}
-        <p class="dashboard-detail-empty">No active alert details yet.</p>
+        <p class="dashboard-detail-empty">No active alerts${excluded ? ` / ${excluded} excluded` : ""}</p>
       </section>
     `;
   }
@@ -942,6 +993,7 @@ function renderDashboardAlertDetail() {
         <strong>${alerts.length}</strong>
       </div>
       ${thresholdSummary}
+      ${excluded ? `<p class="dashboard-alert-excluded">${excluded} excluded</p>` : ""}
       <div class="dashboard-alert-list">
         ${alerts
           .map((alert) => {
@@ -1085,7 +1137,7 @@ function renderPresentationDashboard() {
       tone: "orange",
       title: "Active<br>Alerts",
       value: counts.active,
-      foot: `${counts.acknowledged} acknowledged`,
+      foot: `${counts.acknowledged} acknowledged / ${counts.excluded} excluded`,
       icon: "/assets/media/full-stack-support-icon.svg",
       bg: "#f36b42",
       fg: "#080808",
@@ -1350,7 +1402,8 @@ function renderSmcDeviceFacts(device) {
 
 function canConfigureInterfaceAlerting(device) {
   return Boolean(device?.seed_key && device.alerting_enabled && !device.smc_source_key
-    && !["endpoint", "segment", "media-server"].includes(device.device_type));
+    && !["endpoint", "segment", "media-server"].includes(device.device_type)
+    && !String(device.id || "").startsWith("candidate-"));
 }
 
 function interfaceAlertingKey(deviceId, interfaceId) {
@@ -1360,8 +1413,9 @@ function interfaceAlertingKey(deviceId, interfaceId) {
 function interfaceAlertingState(device, iface) {
   const edit = appState.interfaceAlertingEdits.get(interfaceAlertingKey(device.id, iface.id));
   return {
-    enabled: edit?.pending ? edit.enabled : iface.alerting_enabled !== false,
+    enabled: edit?.pending || edit?.awaitingSnapshot ? edit.enabled : iface.alerting_enabled !== false,
     pending: Boolean(edit?.pending),
+    syncing: Boolean(edit?.awaitingSnapshot),
     error: edit?.error || ""
   };
 }
@@ -1371,10 +1425,10 @@ function renderInterfaceAlertingControl(device, iface) {
   const state = interfaceAlertingState(device, iface);
   return `<div class="device-interface-alerting${state.pending ? " is-pending" : state.error ? " is-error" : ""}" data-interface-alerting-control aria-busy="${state.pending}">
     <label title="Port-specific alerts only. SNMP collection, history and device-unreachable alerts remain enabled.">
-      <input type="checkbox" data-interface-alerting data-device-id="${escapeHtml(device.id)}" data-interface-id="${escapeHtml(iface.id)}" aria-label="${escapeHtml(`Port alerts for ${iface.name || iface.if_descr || iface.id}`)}"${state.enabled ? " checked" : ""}${state.pending ? " disabled" : ""}>
-      <span>Port alerts</span>
+      <input type="checkbox" data-interface-alerting data-device-id="${escapeHtml(device.id)}" data-interface-id="${escapeHtml(iface.id)}" aria-label="${escapeHtml(`Port alerts for ${iface.name || iface.if_descr || iface.id}`)}" aria-disabled="${state.pending}"${state.enabled ? " checked" : ""}>
+      <span data-interface-alerting-label>Port alerts${state.enabled ? "" : " excluded"}</span>
     </label>
-    <span class="device-interface-alerting-status" data-interface-alerting-status role="status" title="${escapeHtml(state.error)}">${state.pending ? "Saving..." : state.error ? "Save failed" : ""}</span>
+    <span class="device-interface-alerting-status" data-interface-alerting-status role="status" title="${escapeHtml(state.error)}">${state.pending ? "Saving..." : state.error ? "Save failed" : state.syncing ? "Syncing..." : ""}</span>
   </div>`;
 }
 
@@ -1382,7 +1436,7 @@ function renderInterfaceAlertingSummary(device) {
   if (!canConfigureInterfaceAlerting(device)) return "";
   const interfaces = device.interfaces || [];
   const enabled = interfaces.filter((iface) => interfaceAlertingState(device, iface).enabled).length;
-  return `<div class="device-fact"><span>Port alerts</span><strong>${enabled} / ${interfaces.length} enabled</strong></div>`;
+  return `<div class="device-fact"><span>Port alerts</span><strong>${enabled} / ${interfaces.length} enabled / ${interfaces.length - enabled} excluded</strong></div>`;
 }
 
 async function saveInterfaceAlerting(deviceId, interfaceId, enabled) {
@@ -1390,14 +1444,17 @@ async function saveInterfaceAlerting(deviceId, interfaceId, enabled) {
   const iface = device?.interfaces?.find((item) => String(item.id) === String(interfaceId));
   if (!canConfigureInterfaceAlerting(device) || !iface || typeof enabled !== "boolean") return;
   const key = interfaceAlertingKey(device.id, iface.id);
-  if (appState.interfaceAlertingEdits.get(key)?.pending) return;
+  if (appState.interfaceAlertingEdits.get(key)?.pending) {
+    renderPresentationDevices();
+    return;
+  }
   appState.interfaceAlertingEdits.set(key, { enabled, pending: true, error: "" });
   renderPresentationDevices();
   try {
     const result = await apiPostJson("/api/interface-alerting", { device_id: device.id, interface_id: iface.id, enabled });
     if (!result.snapshot) throw new Error("Missing snapshot in port-alert response");
-    appState.snapshot = result.snapshot;
-    appState.interfaceAlertingEdits.delete(key);
+    if (applyActionSnapshot(result)) appState.interfaceAlertingEdits.delete(key);
+    else appState.interfaceAlertingEdits.set(key, { enabled, pending: false, awaitingSnapshot: true, error: "" });
     renderAll();
   } catch (error) {
     // The optimistic value lives outside the snapshot, so failure restores current truth.
@@ -1468,7 +1525,9 @@ function patchMonitorInterfaces(list, incoming) {
         const nextInput = nextControl.querySelector("[data-interface-alerting]");
         input.checked = nextInput.checked;
         input.disabled = nextInput.disabled;
+        input.setAttribute("aria-disabled", nextInput.getAttribute("aria-disabled"));
         input.setAttribute("aria-label", nextInput.getAttribute("aria-label"));
+        control.querySelector("[data-interface-alerting-label]").textContent = nextControl.querySelector("[data-interface-alerting-label]").textContent;
         control.className = nextControl.className;
         control.setAttribute("aria-busy", nextControl.getAttribute("aria-busy"));
         const status = control.querySelector("[data-interface-alerting-status]");
@@ -2084,7 +2143,7 @@ function bindAlertActionButtons(scope = document) {
       const action = button.dataset.alertAction;
       const alertId = button.dataset.alertId;
       const result = await apiPost(`/api/alerts/${alertId}/${action}`);
-      appState.snapshot = result.snapshot;
+      applyActionSnapshot(result);
       renderAll();
     });
   });
@@ -2112,7 +2171,7 @@ function bindMacLabelForms(scope = document) {
       if (submit) submit.disabled = true;
       try {
         const result = await apiPostJson(isDeviceLabel ? "/api/device-labels" : "/api/mac-labels", payload);
-        appState.snapshot = result.snapshot;
+        applyActionSnapshot(result);
         for (const name of ["name", "description"]) {
           if (form.elements[name]) form.elements[name].defaultValue = payload[name];
         }
@@ -3753,37 +3812,39 @@ function startParticleOrb() {
 function renderAlerts() {
   const target = document.getElementById("alertList");
   if (!target) return;
-  if (appState.snapshot.alerts.length === 0) {
+  const alerts = appState.snapshot.alerts.filter((alert) => !alert.suppressed);
+  const excluded = appState.snapshot.alerts.filter((alert) => alert.suppressed);
+  if (alerts.length === 0 && excluded.length === 0) {
     target.innerHTML = `
       <article class="alert-item">
         <div>
           <strong>No active alerts</strong>
-          <p class="muted">Live SNMP import will create basic admin-up/oper-down alerts.</p>
         </div>
       </article>
     `;
     return;
   }
-  target.innerHTML = appState.snapshot.alerts
-    .map((alert) => {
+  const renderAlert = (alert) => {
       const device = getDeviceById(alert.device_id);
       const canAck = alert.state === "active";
       const canResolve = alert.state !== "resolved";
       return `
-        <article class="alert-item">
+        <article class="alert-item${alert.suppressed ? " is-excluded" : ""}">
           <div>
-            <strong>${alert.title}</strong>
-            <p class="muted">${device ? device.name : "unknown device"} - ${alert.detail}</p>
+            <strong>${escapeHtml(alert.title)}</strong>
+            <p class="muted">${escapeHtml(device ? device.name : "unknown device")} - ${escapeHtml(alert.detail)}</p>
+            ${alert.suppressed ? `<p class="muted">${escapeHtml(alert.suppression_reason || "Port alerts disabled")} / ${escapeHtml(stateLabel(alert.state))}</p>` : ""}
           </div>
-          <span class="status-pill ${alert.state}">${stateLabel(alert.state)}</span>
-          <div class="alert-actions">
-            <button class="small-button" type="button" data-alert-action="ack" data-alert-id="${alert.id}" ${canAck ? "" : "disabled"}>Ack</button>
-            <button class="small-button" type="button" data-alert-action="resolve" data-alert-id="${alert.id}" ${canResolve ? "" : "disabled"}>Resolve</button>
-          </div>
+          <span class="status-pill ${alert.suppressed ? "excluded" : escapeHtml(alert.state)}">${alert.suppressed ? "Excluded" : escapeHtml(stateLabel(alert.state))}</span>
+          ${alert.suppressed ? "" : `<div class="alert-actions">
+            <button class="small-button" type="button" data-alert-action="ack" data-alert-id="${escapeHtml(alert.id)}" ${canAck ? "" : "disabled"}>Ack</button>
+            <button class="small-button" type="button" data-alert-action="resolve" data-alert-id="${escapeHtml(alert.id)}" ${canResolve ? "" : "disabled"}>Resolve</button>
+          </div>`}
         </article>
       `;
-    })
-    .join("");
+  };
+  target.innerHTML = alerts.map(renderAlert).join("")
+    + (excluded.length ? `<section class="alert-excluded-group" aria-label="Excluded alerts"><h3>${excluded.length} excluded alerts</h3>${excluded.map(renderAlert).join("")}</section>` : "");
 
   bindAlertActionButtons(target);
 }
@@ -3879,14 +3940,14 @@ function switchView(view, behavior = "smooth") {
 
 async function runDiscovery() {
   const result = await apiPost("/api/discovery");
-  appState.snapshot = result.snapshot;
+  applyActionSnapshot(result);
   renderAll();
   switchView("topology");
 }
 
 async function clearLiveInventory(resultId = "seedResult") {
   const result = await apiPost("/api/live/clear");
-  appState.snapshot = result.snapshot;
+  applyActionSnapshot(result);
   appState.selectedDeviceId = "";
   const resultEl = document.getElementById(resultId);
   if (resultEl) {
@@ -3938,7 +3999,7 @@ async function submitSeed(event) {
   submit.disabled = true;
   try {
     const result = await apiPostJson("/api/live/seed", payload);
-    appState.snapshot = result.snapshot;
+    applyActionSnapshot(result);
     appState.selectedDeviceId = result.snapshot.devices[0]?.id || "";
     resultEl.className = "seed-result success";
     if (result.counts.interfaces === 0) {
@@ -3977,7 +4038,7 @@ async function submitPresentationSeed(event) {
   submit.disabled = true;
   try {
     const result = await apiPostJson("/api/live/seed", payload);
-    appState.snapshot = result.snapshot;
+    applyActionSnapshot(result);
     appState.selectedDeviceId = result.snapshot.devices[0]?.id || "";
     resultEl.className = result.counts.interfaces === 0 ? "seed-result error" : "seed-result success";
     resultEl.textContent = result.counts.interfaces === 0
@@ -4008,7 +4069,7 @@ async function submitPresentationSmc(event) {
   submit.disabled = true;
   try {
     const result = await apiPostJson("/api/live/smc", payload);
-    appState.snapshot = result.snapshot;
+    applyActionSnapshot(result);
     const imported = result.snapshot.devices.find((device) => device.smc_source_key === result.source.key);
     appState.selectedDeviceId = imported?.id || appState.selectedDeviceId;
     resultEl.className = "seed-result success";

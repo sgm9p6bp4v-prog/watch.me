@@ -21,17 +21,21 @@ orchestration:
   snmp_worker: watch_me/snmp_live.py, bounded diagnostics and isolated SNMP regression tests
 infrastructure_note: Referenced infra--ci-cd sprint blueprint is unavailable on this host; scoped local state records the execution.
 checks:
-  interface_policy: pending
-  interface_ui: pending
-  inventory_165: pending
-  isolated_fault_tests: pending
-  live_disruptive_tests: awaiting_user_port_and_window
-  regressions_and_review: pending
+  interface_policy: verified
+  interface_ui: verified_in_isolated_browser
+  inventory_165: transport_verified_fdb_consistency_partial
+  isolated_fault_tests: verified
+  live_disruptive_tests: not_run_requires_new_port_and_window
+  regressions_and_review: regressions_green_independent_review_pending
 next_actions:
-  - Implement persistent port alert choices without erasing measurements or falsely resolving alarms.
-  - Isolate .165 collection deadlines and preserve partial evidence.
-  - Verify regressions, browser controls, restart and database preservation.
-  - Record live test prerequisites and limits without claiming a soak test has completed.
+  - Complete independent review and final local restart/preservation checks.
+  - Keep the physical failure and multi-day soak tests explicitly outstanding.
+evidence:
+  python: 432 passed
+  javascript: 85 passed, zero skipped; browser fixture screenshots under /private/tmp/watch-me-mvp-proof.
+  source_165: 47/47 OIDs twice; actual collector 31/31 metric interfaces in 3.58/3.53 seconds, no timeout, FDB consistency partial.
+  preservation: 14 managed device IDs, SNMP interface IDs, 74 coordinate pairs, labels and 12 encrypted credential records preserved.
+  report: 90_reports/watch-me-mvp-validation-2026-10-28.md
 resume_2026_10_28:
   - Recovered interrupted backend/frontend/diagnostic work; no new tests had been saved.
   - User reports the physical fault affecting .165 is repaired; verify with read-only probes.

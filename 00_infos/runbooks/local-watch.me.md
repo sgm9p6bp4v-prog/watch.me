@@ -16,8 +16,9 @@ Poller wird weiterverwendet; eine Dateisperre verhindert doppelte Worker.
 Beim regulaeren Server-Shutdown wird nur der vom Server gestartete Poller
 beendet. Ein zuvor manuell gestarteter Poller bleibt unabhaengig aktiv.
 
-`scripts/run_watch.me.sh` installiert fehlende Dependencies und darf deshalb
-nur nach Install-/Download-Freigabe verwendet werden.
+`scripts/run_watch.me.sh` verwendet nur die vorhandene `.venv` und installiert
+nichts. Fehlt die Umgebung, bricht der Start ab; eine Installation benoetigt
+eine separate Freigabe. Der Server ist nur auf diesem Mac erreichbar.
 
 ## Verifikation
 
@@ -31,25 +32,42 @@ Portstatus, Zaehler und Traffic automatisch alle 30 Sekunden. Der vollstaendige
 SNMP-Inventarlauf fuer LLDP, VLANs, FDB, ARP und Topologie folgt alle 15 Minuten;
 eine manuell angeforderte Discovery startet ihn sofort.
 
-Verifiziert am 2026-10-09: Server allein gestartet, Poller automatisch aktiv;
-ein simulierter Poller-Abbruch wurde nach etwa 6 Sekunden behoben.
+Historische Verifikation vom 2026-10-09: Server allein gestartet, Poller
+automatisch aktiv; ein Poller-Abbruch wurde nach etwa 6 Sekunden behoben.
 Ein zweiter Poller-Start wurde ohne zusaetzlichen Pollinglauf abgewiesen.
-Die Folgezyklen lagen etwa 30 Sekunden auseinander, der letzte Lauf war
-mit 14 von 14 Geraeten erfolgreich. Regression: 132 Python- und
-38 JavaScript-Tests bestanden.
+Aktuelle Nachweise und Grenzen stehen in `90_reports/`; historische Erfolge
+beweisen nicht die aktuelle Erreichbarkeit der LAN.
+
+## Port-Alarme
+
+Im Monitor besitzt jedes Interface eines verwalteten SNMP-Seeds eine Checkbox
+`Port alerts`. Standard bleibt der bisherige Wert; es werden keine Ports
+automatisch ausgeschlossen. Aenderungen werden im Server-DB unter stabilen
+Device-/Interface-IDs gespeichert und gelten auch nach Rediscovery/Neustart.
+
+Deaktivieren unterdrueckt nur portbezogene Alarme. SNMP-Abfragen, Portstatus,
+Traffic und Historie laufen weiter; der Host-Ausfallalarm bleibt aktiv.
+Ein ausgeschlossener bestehender Vorfall wird als ausgeschlossen aufbewahrt,
+nicht als behoben gemeldet. `Clear All` setzt mit dem Inventar auch diese
+Port-Ausnahmen zurueck. Weitere Abnahmeschritte: `mvp-acceptance.md`.
 
 ## State und Security
 
-- Persistenz: `data/watch.me_state.json`.
-- Die Datei ist nicht Teil von Git.
-- Der Light-Build speichert SNMP-Credentials dort im Klartext.
-- Kein Internet-Expose, kein Multi-User-Betrieb, keine produktiven Secrets.
-- Vor Weitergabe oder Reset die Datei sicher entfernen bzw. getrennt sichern.
+- Operative Persistenz: SQLite `data/watch.me.db`, inklusive WAL/SHM waehrend
+  des Betriebs. Ein explizites `DATABASE_URL` kann den Pfad aendern.
+- SNMP-Credentials sind im DB verschluesselt. Die separate Master-Key-Datei
+  `data/watch.me_master.key` muss erhalten und vertraulich bleiben.
+- Die alte JSON-Datei ist ein Legacy-Importpfad, kein aktuelles Backup.
+- DB, Schluessel und Backups gehoeren nicht in Git oder Tickets.
+- Backup via `scripts/backup_watch.me.sh`; Restore nur offline nach Runbook.
+  Archive enthalten den Schluessel und sind nicht als Gesamtarchiv verschluesselt.
+- Kein LAN-/Internet-Expose und kein Multi-User-Betrieb; Authentifizierung und
+  externe Benachrichtigungen sind bewusst nicht Teil dieses lokalen MVP.
 
 ## Fehlerbehebung
 
 - Health nicht erreichbar: Uvicorn-Prozess und Port 5173 pruefen.
 - SNMP-Seed fehlschlaegt: Erreichbarkeit, read-only SNMP und LLDP am Switch
   pruefen; Secrets nicht in Logs oder Tickets kopieren.
-- Persistierter Fehlerzustand: Prozess stoppen, `data/watch.me_state.json`
-  separat sichern und nur bewusst zuruecksetzen.
+- Persistierter Fehlerzustand: zuerst DB/Schluessel mit dem Backup-Tool sichern.
+  Nicht die DB oder WAL loeschen und nicht die Legacy-JSON-Datei darueberkopieren.
