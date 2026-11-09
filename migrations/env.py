@@ -8,6 +8,7 @@ from alembic import context
 from sqlalchemy import engine_from_config, pool
 
 from watch_me.storage import default_database_url, metadata
+from watch_me.network_test import metadata as network_test_metadata
 
 
 config = context.config
@@ -15,7 +16,7 @@ config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-target_metadata = metadata
+target_metadata = [metadata, network_test_metadata]
 
 
 def _database_url() -> str:

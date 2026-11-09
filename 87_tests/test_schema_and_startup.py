@@ -40,7 +40,8 @@ def test_full_migration_chain_and_provenance_downgrade(tmp_path):
     command = [sys.executable, "-m", "alembic", "-c", str(ROOT / "alembic.ini")]
     subprocess.run([*command, "upgrade", "head"], cwd=ROOT, env=env, check=True, capture_output=True)
     with sqlite3.connect(path) as conn:
-        assert conn.execute("select version_num from alembic_version").fetchone()[0] == "0005_sample_provenance"
+        assert conn.execute("select version_num from alembic_version").fetchone()[0] == "0006_network_tests"
+        assert conn.execute("select count(*) from network_test_runs").fetchone()[0] == 0
         conn.execute("insert into interface_samples(device_id, interface_id, ts) values ('s', 'i', 1)")
     subprocess.run([*command, "downgrade", "0004_encrypt_seed_credentials"], cwd=ROOT, env=env, check=True, capture_output=True)
     with sqlite3.connect(path) as conn:

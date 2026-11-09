@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'">
   <title>Network Test | watch.me</title>
   <link rel="icon" type="image/png" sizes="512x512" href="/assets/media/favicon.png?v=watch-me-favicon-2">
   <style>
@@ -107,6 +107,20 @@
     .line-chart circle { fill: var(--cream); }
     .chart[data-chart="line"] .pill-grid { display: none; }
     .chart[data-chart="line"] .line-chart { display: block; }
+    .network-path { display: none; margin-top: 16px; }
+    .chart[data-chart="map"] .network-path { display: block; }
+    .chart[data-chart="map"] .plot-area, .chart[data-chart="map"] .x-axis { display: none; }
+    .path-canvas { position: relative; height: 340px; overflow: hidden; border-radius: 4px; background: #f9faee; }
+    .path-canvas svg { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+    .path-canvas svg:active { cursor: grabbing; }
+    .path-tools { position: absolute; left: 10px; top: 10px; z-index: 1; display: flex; gap: 4px; }
+    .path-tools button { width: 30px; height: 30px; border: 1px solid #cbd2c8; border-radius: 4px; background: #fff; color: #181919; display: grid; place-items: center; padding: 0; }
+    .path-tools .icon { width: 16px; height: 16px; }
+    .path-evidence { color: #c5bca9; font-size: 11px; line-height: 1.5; margin: 10px 0 0; overflow-wrap: anywhere; }
+    .test-error { color: #9a302e; margin: 12px 0 0; font-size: 12px; overflow-wrap: anywhere; }
+    .test-status-note { color: var(--muted); font-size: 11px; margin: 8px 0 0; }
+    .status[data-state="failed"], .status[data-state="interrupted"] { color: #9a302e; border-color: #dfb9b5; background: #f8e8e5; }
+    .status[data-state="running"], .status[data-state="queued"] { color: #396971; border-color: #c2d7da; background: #e4eef0; }
     .x-axis { display: flex; justify-content: space-between; font-size: 10px; color: #a7a096; margin: 10px 0 0 32px; }
     .chart-footer { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; color: #bdb4a7; margin-top: 14px; font-size: 10px; padding-top: 10px; border-top: 1px solid #443d36; }
     .progress { height: 3px; background: var(--aqua); position: absolute; top: 0; left: 0; width: 100%; transform-origin: left; transform: scaleX(1); }
@@ -158,11 +172,9 @@
         <div class="host-fields">
           <label class="eyebrow" for="source">Source</label>
           <div class="host-picker" id="sourcePicker">
-            <input id="source" name="source" form="testForm" value="Mac watch.me" type="text" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="sourceOptions" autocomplete="off" autocapitalize="none" spellcheck="false" required>
-            <button class="picker-toggle" id="sourceToggle" type="button" aria-label="Choose source host" aria-controls="sourceOptions" aria-expanded="false" title="Choose source host"><i data-icon="ChevronDown"></i></button>
-            <div class="picker-menu" id="sourceOptions" role="listbox" aria-label="Source hosts" hidden></div>
+            <input id="source" name="source" value="Mac watch.me" type="text" aria-label="Source: Mac watch.me" readonly>
           </div>
-          <div class="host-meta mono" id="routeSourceMeta">192.168.0.242 &middot; en12</div>
+          <div class="host-meta mono" id="routeSourceMeta">Checking local interface</div>
         </div>
       </div>
       <div class="route-wire"><span><i data-icon="ArrowRight" id="routeArrow"></i><span class="wire-text" id="routeProtocol">TCP &middot; 1 stream</span></span></div>
@@ -171,7 +183,7 @@
         <div class="host-fields">
           <label class="eyebrow" for="target">Destination</label>
           <div class="host-picker" id="targetPicker">
-            <input id="target" name="target" form="testForm" value="QLab B" type="text" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="targetOptions" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+            <input id="target" name="target" form="testForm" value="192.168.0.8" type="text" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="targetOptions" autocomplete="off" autocapitalize="none" spellcheck="false" required>
             <button class="picker-toggle" id="targetToggle" type="button" aria-label="Choose destination host" aria-controls="targetOptions" aria-expanded="false" title="Choose destination host"><i data-icon="ChevronDown"></i></button>
             <div class="picker-menu" id="targetOptions" role="listbox" aria-label="Destination hosts" hidden></div>
           </div>
@@ -188,478 +200,54 @@
           <div class="field-split full"><label class="field"><span>Duration</span><select id="duration" name="duration"><option value="10">10 seconds</option><option value="20">20 seconds</option><option value="30">30 seconds</option></select></label><label class="field"><span>Port</span><input id="port" name="port" type="number" value="5201" min="1" max="65535" required></label></div>
           <div class="field full"><div class="rate-head"><label class="field-title" for="rate" style="margin:0">Bandwidth limit / direction</label><output id="rateValue" for="rate">50 Mbit/s</output></div><input id="rate" name="rate" type="range" min="5" max="200" step="5" value="50"><div class="range-ends"><span>5 Mbit/s</span><span>200 Mbit/s</span></div></div>
         </fieldset>
-        <button class="run" id="runButton" type="submit"><i data-icon="Play"></i><span>Simulate test</span></button>
-        <div class="settings-footer"><span>1 stream / direction</span><span class="connection-version">iperf3 &middot; 3.21 / 3.22</span></div>
+        <button class="run" id="runButton" type="submit" disabled><i data-icon="Play"></i><span>Start test</span></button>
+        <div class="settings-footer"><span>1 stream / direction</span><span class="connection-version" id="iperfVersion">Checking iperf3</span></div>
+        <p class="test-error" id="testError" role="alert" hidden></p>
+        <p class="test-status-note" id="testStatusNote" role="status" aria-live="polite"></p>
       </form>
       <section class="results" aria-labelledby="resultsTitle">
         <header class="results-head">
-          <div class="result-title"><h2 id="resultsTitle">Result</h2><span class="status" id="resultStatus" role="status" aria-live="polite"><i data-icon="Check"></i>Measured test</span></div>
-          <div class="result-tools"><div class="chart-tabs" aria-label="Chart view"><button type="button" data-chart-mode="pills" aria-pressed="true">Pills</button><button type="button" data-chart-mode="line" aria-pressed="false">Line</button></div><button class="icon-button" id="downloadResult" type="button" aria-label="Download result JSON" title="Download result JSON"><i data-icon="Download"></i></button></div>
+          <div class="result-title"><h2 id="resultsTitle">Result</h2><span class="status" id="resultStatus" role="status" aria-live="polite">Not run</span></div>
+          <div class="result-tools"><div class="chart-tabs" aria-label="Chart view"><button type="button" data-chart-mode="pills" aria-pressed="true">Pills</button><button type="button" data-chart-mode="line" aria-pressed="false">Line</button><button type="button" data-chart-mode="map" aria-pressed="false">Map</button></div><button class="icon-button" id="downloadResult" type="button" aria-label="Download result JSON" title="Download result JSON" disabled><i data-icon="Download"></i></button></div>
         </header>
         <div class="chart" id="chart" data-chart="pills">
           <div class="progress" id="progress"></div>
-          <div class="chart-top"><div><span class="chart-kicker">Throughput &middot; received average</span><div class="chart-current"><span id="currentRate">49.99</span> <small>Mbit/s</small></div></div><span class="legend" id="chartLegend">Send</span></div>
+          <div class="chart-top"><div><span class="chart-kicker" id="chartKicker">Throughput</span><div class="chart-current"><span id="currentRate">n/a</span> <small>Mbit/s</small></div></div><span class="legend" id="chartLegend">No measurements</span></div>
           <div class="plot-area" id="plotArea">
             <div class="y-axis" aria-hidden="true"><span id="axisMax">60</span><span id="axisMid">30</span><span>0</span></div>
-            <div class="pill-grid" id="pillGrid" role="img" aria-label="Sent throughput: approximately 50 Mbit/s for 10 seconds"></div>
+            <div class="pill-grid" id="pillGrid" role="img" aria-label="No throughput measurements"></div>
             <svg class="line-chart" id="lineChart" viewBox="0 0 1000 200" preserveAspectRatio="none" role="img" aria-label="Throughput line chart"><line x1="0" y1="5" x2="1000" y2="5"></line><line x1="0" y1="100" x2="1000" y2="100"></line><line x1="0" y1="195" x2="1000" y2="195"></line><path id="linePath"></path><g id="linePoints"></g></svg>
           </div>
           <div class="x-axis" aria-hidden="true"><span>0 s</span><span id="axisQuarter">2.5 s</span><span id="axisHalf">5 s</span><span id="axisThreeQuarter">7.5 s</span><span id="axisEnd">10 s</span></div>
-          <div class="chart-footer"><span id="chartSource">Measured test &middot; 06 Oct 2026, 17:00 CEST</span><span id="sampleInfo">10 intervals &middot; 1 s</span></div>
+          <div class="network-path">
+            <div class="path-canvas">
+              <div class="path-tools" aria-label="Path map controls">
+                <button id="pathZoomIn" type="button" aria-label="Zoom in path map" title="Zoom in">+</button>
+                <button id="pathZoomOut" type="button" aria-label="Zoom out path map" title="Zoom out">-</button>
+                <button id="pathFit" type="button" aria-label="Fit network map" title="Fit network map"><i data-icon="Maximize"></i></button>
+              </div>
+              <svg id="pathMap" role="img" aria-label="Current network topology" tabindex="0" viewBox="0 0 1000 500"></svg>
+            </div>
+            <p class="path-evidence" id="pathEvidence" role="status">Topology not loaded</p>
+          </div>
+          <div class="chart-footer"><span id="chartSource">No test selected</span><span id="sampleInfo">0 intervals</span></div>
           <output class="plot-tooltip" id="plotTooltip" hidden></output>
         </div>
         <div class="metrics">
-          <div class="metric"><span id="receivedRateLabel">Received throughput</span><strong id="receivedRate">49.99</strong><small>Mbit/s</small></div>
-          <div class="metric"><span>Received data</span><strong id="receivedBytes">62.5</strong><small>MB</small></div>
-          <div class="metric"><span id="lossLabel">TCP retransmissions</span><strong id="retransmits">1</strong></div>
-          <div class="metric"><span>Actual duration</span><strong id="elapsedTime">10.01</strong><small>s</small></div>
+          <div class="metric"><span id="receivedRateLabel">Received throughput</span><strong id="receivedRate">n/a</strong><small>Mbit/s</small></div>
+          <div class="metric"><span>Received data</span><strong id="receivedBytes">n/a</strong><small>MB</small></div>
+          <div class="metric"><span id="lossLabel">TCP retransmissions</span><strong id="retransmits">n/a</strong></div>
+          <div class="metric"><span>Actual duration</span><strong id="elapsedTime">n/a</strong><small>s</small></div>
         </div>
-        <dl class="test-meta"><div><dt>Destination interface</dt><dd id="targetInterface">9c:76:0e:7c:ef:f6</dd></div><div><dt>Inventory attachment</dt><dd id="targetAttachment">Rack201 &middot; TGigaEthernet0/27</dd></div><div><dt>Result parameters</dt><dd id="resultParameters">TCP &middot; send &middot; 50 Mbit/s &middot; 10 s</dd></div><div><dt>Result hosts</dt><dd id="resultHosts">192.168.0.242 &rarr; 192.168.0.8</dd></div></dl>
+        <dl class="test-meta"><div><dt>Destination interface</dt><dd id="targetInterface">Unknown</dd></div><div><dt>Topology path</dt><dd id="targetAttachment">Unknown</dd></div><div><dt>Result parameters</dt><dd id="resultParameters">No test selected</dd></div><div><dt>Result hosts</dt><dd id="resultHosts">No test selected</dd></div></dl>
       </section>
     </div>
     <section class="history" aria-labelledby="historyTitle">
-      <header class="history-head"><h2 id="historyTitle">Recent tests</h2><span class="history-count" id="historyCount">1 measurement</span></header>
-      <div class="table-wrap"><table><thead><tr><th>Destination</th><th>Date / data source</th><th>Protocol</th><th>Received</th><th>Duration</th><th>Status</th></tr></thead><tbody id="historyRows"><tr><td><button class="history-open" id="showRealTest" type="button" title="Show measured test"><i data-icon="ArrowRight"></i><span><span class="history-host-name">QLab B</span><span class="history-host-ip mono">192.168.0.242 &rarr; 192.168.0.8</span></span></button></td><td>06 Oct 2026, 17:00<br><span class="history-real">Measured test</span></td><td>TCP &middot; send</td><td class="mono">49.99 Mbit/s</td><td class="mono">10.01 s</td><td>Completed</td></tr></tbody></table></div>
+      <header class="history-head"><h2 id="historyTitle">Recent tests</h2><span class="history-count" id="historyCount">0 tests</span></header>
+      <div class="table-wrap"><table><thead><tr><th>Destination</th><th>Date</th><th>Protocol</th><th>Received</th><th>Duration</th><th>Status</th></tr></thead><tbody id="historyRows"></tbody></table></div>
     </section>
-    <footer><span id="footerMeta">End-to-end measurement &middot; test limit: 50 Mbit/s</span></footer>
+    <footer><span id="footerMeta">Ready to collect real measurements</span></footer>
   </main>
-  <script>
-    const isEmbedded = Boolean(window.parent && window.parent !== window);
-    if (isEmbedded) {
-      document.body.classList.add("is-embedded");
-      document.addEventListener("keydown", event => {
-        if (event.key === "Escape" && !event.defaultPrevented) {
-          event.preventDefault();
-          window.parent.postMessage({type: "watch.me:speed-test-close"}, window.location.origin);
-        }
-      });
-    }
-
-    /*
-     * Icon geometry from the locally bundled Lucide library, ISC License.
-     * Copyright (c) 2026 Lucide Icons and Contributors.
-     * Permission to use, copy, modify, and/or distribute this software for any
-     * purpose with or without fee is hereby granted, provided that the above
-     * copyright notice and this permission notice appear in all copies.
-     * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
-     * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
-     * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
-     * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
-     * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
-     * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
-     * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-     * Feather-derived icons: Copyright (c) 2013-present Cole Bemis, MIT License.
-     * Permission is hereby granted, free of charge, to any person obtaining a copy
-     * of this software and associated documentation files (the "Software"), to deal
-     * in the Software without restriction, including without limitation the rights
-     * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-     * copies of the Software, and to permit persons to whom the Software is
-     * furnished to do so, subject to the following conditions:
-     * The above copyright notice and this permission notice shall be included in all
-     * copies or substantial portions of the Software.
-     * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-     * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-     * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-     * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-     * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-     * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-     * SOFTWARE.
-     */
-    const icons = {
-      ArrowLeft: [["path", {d: "m12 19-7-7 7-7"}], ["path", {d: "M19 12H5"}]],
-      ArrowRight: [["path", {d: "M5 12h14"}], ["path", {d: "m12 5 7 7-7 7"}]],
-      ArrowLeftRight: [["path", {d: "M8 3 4 7l4 4"}], ["path", {d: "M4 7h16"}], ["path", {d: "m16 21 4-4-4-4"}], ["path", {d: "M20 17H4"}]],
-      Monitor: [["rect", {width: "20", height: "14", x: "2", y: "3", rx: "2"}], ["line", {x1: "8", x2: "16", y1: "21", y2: "21"}], ["line", {x1: "12", x2: "12", y1: "17", y2: "21"}]],
-      Play: [["path", {d: "M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z"}]],
-      Square: [["rect", {width: "18", height: "18", x: "3", y: "3", rx: "2"}]],
-      Download: [["path", {d: "M12 15V3"}], ["path", {d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"}], ["path", {d: "m7 10 5 5 5-5"}]],
-      ChevronDown: [["path", {d: "m6 9 6 6 6-6"}]],
-      Check: [["path", {d: "M20 6 9 17l-5-5"}]]
-    };
-    const $ = (id) => document.getElementById(id);
-    const number = (value, digits = 2) => new Intl.NumberFormat("en-GB", {minimumFractionDigits: digits, maximumFractionDigits: digits}).format(value);
-    const svgNS = "http://www.w3.org/2000/svg";
-    function svgNode(tag, attrs) {
-      const node = document.createElementNS(svgNS, tag);
-      Object.entries(attrs).forEach(([key, value]) => node.setAttribute(key, value));
-      return node;
-    }
-    function icon(name) {
-      const node = svgNode("svg", {viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": "1.7", "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true", class: "icon"});
-      icons[name].forEach(([tag, attrs]) => node.append(svgNode(tag, attrs)));
-      return node;
-    }
-    document.querySelectorAll("[data-icon]").forEach((el) => {
-      const node = icon(el.dataset.icon);
-      if (el.id) node.id = el.id;
-      el.replaceWith(node);
-    });
-
-    // Measured on 2026-10-06. Per-second samples are sender values; summary is receiver data.
-    const realTest = Object.freeze({
-      origin: "measured", timestamp: "2026-10-06T15:00:57.757Z", source: "192.168.0.242", target: "192.168.0.8", targetName: "QLab B", port: 5201,
-      protocol: "TCP", direction: "send", duration: 10, limitMbps: 50, seconds: 10.00565, bytes: 62521344, receivedMbps: 49.988831510196745,
-      retransmits: 1, samples: Object.freeze([50.187909667, 50.222212463, 49.362989760, 50.250843934, 50.331600000, 50.369224032, 49.245201498, 50.368668209, 50.296087143, 49.281397682])
-    });
-    let result = realTest;
-    let timer = null;
-    let simulation = null;
-    let cols = 32;
-    const rows = 8;
-    let cells = [];
-    let simulationRecord = null;
-    const directionNames = {send: "send", receive: "receive", both: "bidirectional"};
-
-
-    const hostCatalog = Object.freeze([
-      Object.freeze({name: "Mac watch.me", ip: "192.168.0.242", interface: "en12"}),
-      Object.freeze({name: "QLab B", ip: "192.168.0.8", interface: "Ethernet"})
-    ]);
-
-    function resolveHost(value) {
-      const text = value.trim();
-      const known = hostCatalog.find(host => host.name.toLowerCase() === text.toLowerCase() || host.ip === text);
-      if (known) return known;
-      const parts = text.split(".");
-      if (parts.length !== 4 || parts.some(part => !/^\d{1,3}$/.test(part) || Number(part) > 255)) return null;
-      const ip = parts.map(Number).join(".");
-      return hostCatalog.find(host => host.ip === ip) || {name: ip, ip, interface: ""};
-    }
-
-    function validateHosts() {
-      const hosts = {};
-      for (const id of ["source", "target"]) {
-        const input = $(id);
-        input.setCustomValidity("");
-        hosts[id] = resolveHost(input.value);
-        if (!hosts[id]) {
-          input.setCustomValidity("Select a known host or enter a valid IPv4 address.");
-          input.reportValidity();
-          return null;
-        }
-      }
-      if (hosts.source.ip === hosts.target.ip) {
-        $("target").setCustomValidity("Choose a destination different from the source.");
-        $("target").reportValidity();
-        return null;
-      }
-      return hosts;
-    }
-
-    function updateRouteControls() {
-      const source = resolveHost($("source").value);
-      const target = resolveHost($("target").value);
-      $("routeSourceMeta").textContent = source ? source.ip + (source.interface ? " · " + source.interface : "") : "IPv4 address";
-      $("routeTargetMeta").textContent = target ? target.ip + ":" + $("port").value : "IPv4 address";
-      const direction = document.querySelector('input[name="direction"]:checked').value;
-      const protocol = document.querySelector('input[name="protocol"]:checked').value;
-      $("routeProtocol").textContent = protocol + (direction === "both" ? " · 2 streams" : " · 1 stream");
-      const arrow = icon(direction === "receive" ? "ArrowLeft" : direction === "both" ? "ArrowLeftRight" : "ArrowRight");
-      arrow.id = "routeArrow";
-      $("routeArrow").replaceWith(arrow);
-    }
-
-    function restoreResultHosts() {
-      $("source").value = resolveHost(result.source).name;
-      $("target").value = resolveHost(result.target).name;
-      $("source").setCustomValidity("");
-      $("target").setCustomValidity("");
-      updateRouteControls();
-    }
-
-    function setHostsDisabled(disabled) {
-      hostPickers.forEach(picker => picker.close());
-      ["source", "target"].forEach(id => {
-        $(id).disabled = disabled;
-        $(id + "Toggle").disabled = disabled;
-      });
-    }
-
-    function bindHostPicker(id) {
-      const input = $(id), menu = $(id + "Options"), toggle = $(id + "Toggle"), picker = $(id + "Picker");
-      let options = [], active = -1;
-      function close() {
-        menu.hidden = true;
-        input.setAttribute("aria-expanded", "false");
-        toggle.setAttribute("aria-expanded", "false");
-        input.removeAttribute("aria-activedescendant");
-        active = -1;
-      }
-      function highlight(index) {
-        active = index;
-        options.forEach((option, n) => option.setAttribute("aria-selected", String(n === active)));
-        input.setAttribute("aria-activedescendant", options[active].id);
-      }
-      function choose(host) {
-        if (host) input.value = host.name;
-        else if (!resolveHost(input.value) || hostCatalog.some(host => host.name === input.value)) input.value = "";
-        input.setCustomValidity("");
-        input.focus();
-        close();
-        updateRouteControls();
-      }
-      function open(filter = false) {
-        if (input.disabled) return;
-        const text = input.value.trim().toLowerCase();
-        const hosts = hostCatalog.filter(host => !filter || host.name.toLowerCase().includes(text) || host.ip.includes(text));
-        const address = resolveHost(input.value);
-        options = [...hosts, null].map((host, index) => {
-          const option = document.createElement("button");
-          option.type = "button";
-          option.tabIndex = -1;
-          option.id = id + "Option" + index;
-          option.className = "host-option" + (host ? "" : " manual");
-          option.setAttribute("role", "option");
-          option.setAttribute("aria-selected", "false");
-          option.append(document.createTextNode(host ? host.name : address && address.name === address.ip ? "Use " + address.ip : "Enter an IP address"));
-          if (host) {
-            const detail = document.createElement("small");
-            detail.textContent = host.ip + (host.interface ? " · " + host.interface : "");
-            option.append(detail);
-          }
-          option.addEventListener("pointerdown", event => event.preventDefault());
-          option.addEventListener("click", () => choose(host));
-          return option;
-        });
-        menu.replaceChildren(...options);
-        menu.hidden = false;
-        input.setAttribute("aria-expanded", "true");
-        toggle.setAttribute("aria-expanded", "true");
-        input.removeAttribute("aria-activedescendant");
-        active = -1;
-      }
-      input.addEventListener("focus", () => open());
-      input.addEventListener("input", () => {
-        $("source").setCustomValidity("");
-        $("target").setCustomValidity("");
-        open(true);
-        updateRouteControls();
-      });
-      input.addEventListener("keydown", event => {
-        if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-          event.preventDefault();
-          if (menu.hidden) open();
-          highlight(event.key === "ArrowDown" ? (active + 1) % options.length : (active < 0 ? options.length - 1 : (active - 1 + options.length) % options.length));
-        } else if (event.key === "Enter" && !menu.hidden && active >= 0) {
-          event.preventDefault();
-          options[active].click();
-        } else if (event.key === "Escape" && !menu.hidden) {
-          event.preventDefault();
-          close();
-        } else if (event.key === "Enter") close();
-      });
-      toggle.addEventListener("pointerdown", event => event.preventDefault());
-      toggle.addEventListener("click", () => {
-        if (!menu.hidden) close();
-        else { input.focus(); open(); }
-      });
-      picker.addEventListener("focusout", event => { if (!picker.contains(event.relatedTarget)) close(); });
-      document.addEventListener("pointerdown", event => { if (!picker.contains(event.target)) close(); });
-      return {close};
-    }
-
-    function drawChart() {
-      const samples = result.samples;
-      const maximum = Math.max(10, Math.ceil(result.limitMbps * 1.2 / 10) * 10);
-      $("axisMax").textContent = maximum;
-      $("axisMid").textContent = maximum / 2;
-      const duration = result.duration;
-      $("axisQuarter").textContent = `${number(duration / 4, 1)} s`;
-      $("axisHalf").textContent = `${number(duration / 2, 0)} s`;
-      $("axisThreeQuarter").textContent = `${number(duration * .75, 1)} s`;
-      $("axisEnd").textContent = `${duration} s`;
-      $("pillGrid").setAttribute("aria-label", `${result.origin === "measured" ? "Measured test" : "Local simulation"}: ${samples.length} intervals, received average ${number(result.receivedMbps)} Mbit/s.`);
-      cells.forEach((cell, index) => {
-        const col = index % cols;
-        const row = Math.floor(index / cols);
-        const sampleIndex = Math.min(duration - 1, Math.floor(col / cols * duration));
-        const value = samples[sampleIndex];
-        const active = value !== undefined && rows - row <= Math.round(value / maximum * rows);
-        cell.classList.toggle("active", active);
-        cell.dataset.sample = sampleIndex;
-      });
-      const coordinates = samples.map((sample, index) => [duration === 1 ? 0 : index / (duration - 1) * 1000, 195 - sample / maximum * 190]);
-      $("linePath").setAttribute("d", coordinates.map(([x, y], index) => `${index ? "L" : "M"}${x},${y}`).join(" "));
-      $("linePoints").replaceChildren(...coordinates.map(([cx, cy], index) => {
-        const point = svgNode("circle", {cx, cy, r: 4});
-        const title = svgNode("title", {});
-        title.textContent = `Interval ${index + 1}: ${number(samples[index])} Mbit/s`;
-        point.append(title);
-        return point;
-      }));
-      $("lineChart").setAttribute("aria-label", $("pillGrid").getAttribute("aria-label"));
-    }
-
-    function resizeChart() {
-      const width = $("plotArea").getBoundingClientRect().width - 32;
-      const count = Math.max(10, Math.min(40, Math.floor(width / 17)));
-      cols = count;
-      $("pillGrid").style.setProperty("--cols", cols);
-      cells = Array.from({length: rows * cols}, (_, index) => {
-        const cell = document.createElement("span");
-        cell.className = "pill";
-        cell.dataset.column = index % cols;
-        cell.setAttribute("aria-hidden", "true");
-        return cell;
-      });
-      $("pillGrid").replaceChildren(...cells);
-      // Keep both visualizations at the same height, including when the pill view is hidden.
-      $("lineChart").style.height = `${((width - (cols - 1) * 3) / cols / 1.58) * rows + (rows - 1) * 3}px`;
-      drawChart();
-    }
-
-    function renderResult() {
-      const measured = result.origin === "measured";
-      const running = timer !== null;
-      const status = $("resultStatus");
-      status.classList.toggle("simulated", !measured);
-      status.replaceChildren(icon(measured ? "Check" : running ? "Play" : "Square"), document.createTextNode(measured ? "Measured test" : running ? "Simulation running" : result.stopped ? "Simulation stopped" : "Simulation completed"));
-      $("currentRate").textContent = number(result.receivedMbps);
-      $("receivedRate").textContent = number(result.receivedMbps);
-      $("receivedRateLabel").textContent = result.direction === "both" ? "Throughput / direction" : "Received throughput";
-      $("receivedBytes").textContent = number(result.bytes / 1000000, 1);
-      $("elapsedTime").textContent = number(result.seconds);
-      $("lossLabel").textContent = result.protocol === "UDP" ? "UDP loss" : "TCP retransmissions";
-      $("retransmits").textContent = measured ? result.retransmits : "-";
-      $("chartSource").textContent = measured ? "Measured test · 06 Oct 2026, 17:00 CEST" : "Local simulation";
-      $("sampleInfo").textContent = `${result.samples.length} intervals · 1 s`;
-      $("chartLegend").textContent = measured ? "Sent" : `${directionNames[result.direction]}${result.direction === "both" ? " / direction" : ""}`;
-      $("resultHosts").textContent = `${result.source} → ${result.target}`;
-      $("targetInterface").textContent = result.target === "192.168.0.8" ? "9c:76:0e:7c:ef:f6" : "-";
-      $("targetAttachment").textContent = result.target === "192.168.0.8" ? "Rack201 · TGigaEthernet0/27" : "-";
-      $("resultParameters").textContent = `${result.protocol} · ${directionNames[result.direction]} · ${result.limitMbps} Mbit/s · ${result.duration} s`;
-      $("footerMeta").textContent = `${measured ? "End-to-end measurement" : "Local simulation"} · ${result.direction === "both" ? "limit per direction" : "test limit"}: ${result.limitMbps} Mbit/s`;
-      $("downloadResult").disabled = running;
-      const progress = measured ? 1 : result.seconds / result.duration;
-      $("progress").style.transform = `scaleX(${Math.min(1, progress)})`;
-      drawChart();
-    }
-
-    function stopSimulation(cancelled) {
-      clearInterval(timer);
-      timer = null;
-      if (simulation) result = {...result, stopped: cancelled};
-      $("testSettings").disabled = false;
-      setHostsDisabled(false);
-      $("runButton").classList.remove("running");
-      $("runButton").replaceChildren(icon("Play"), Object.assign(document.createElement("span"), {textContent: "Simulate test"}));
-      if (result.origin === "simulated") {
-        simulationRecord = result;
-        renderHistory();
-      }
-      renderResult();
-    }
-
-    function renderHistory() {
-      $("historyRows").querySelector(".simulation-row")?.remove();
-      $("historyCount").textContent = simulationRecord ? "1 measurement · 1 simulation" : "1 measurement";
-      if (!simulationRecord) return;
-      const record = simulationRecord;
-      const row = document.createElement("tr");
-      row.className = "simulation-row";
-      const data = [record.targetName, "Local simulation", `${record.protocol} · ${directionNames[record.direction]}`, `${number(record.receivedMbps)} Mbit/s`, `${number(record.seconds)} s`, record.stopped ? "Stopped" : "Completed"];
-      data.forEach((text, index) => {
-        const cell = document.createElement("td");
-        if (index === 0) {
-          const button = document.createElement("button");
-          button.type = "button";
-          button.className = "history-open";
-          button.append(icon("ArrowRight"), document.createTextNode(text));
-          button.addEventListener("click", () => {
-            if (timer !== null) stopSimulation(true);
-            result = record;
-            restoreResultHosts();
-            renderResult();
-          });
-          cell.append(button);
-        } else {
-          cell.textContent = text;
-          if (index === 1) cell.className = "history-sim";
-        }
-        row.append(cell);
-      });
-      $("historyRows").prepend(row);
-    }
-
-    function updateSimulation() {
-      const elapsed = Math.min(simulation.duration, (performance.now() - simulation.startedAt) / 1000);
-      const count = Math.floor(elapsed);
-      // Synthetic values belong only to the explicitly labelled local simulation.
-      const samples = Array.from({length: count}, (_, index) => simulation.limitMbps * (.94 + .04 * Math.sin(index * 1.3 + .6)));
-      const average = samples.length ? samples.reduce((sum, n) => sum + n, 0) / samples.length : 0;
-      result = {...simulation, origin: "simulated", seconds: elapsed, samples, receivedMbps: average, bytes: average * elapsed * 1000000 / 8 * (simulation.direction === "both" ? 2 : 1), retransmits: null};
-      renderResult();
-      if (elapsed >= simulation.duration) stopSimulation(false);
-    }
-
-    $("testForm").addEventListener("submit", (event) => {
-      event.preventDefault();
-      if (timer !== null) { stopSimulation(true); return; }
-      const hosts = validateHosts();
-      if (!hosts) return;
-      const port = Number($("port").value);
-      if (!Number.isInteger(port) || port < 1 || port > 65535) {
-        $("port").setCustomValidity("Enter a port between 1 and 65535.");
-        $("port").reportValidity();
-        return;
-      }
-      $("port").setCustomValidity("");
-      simulation = {
-        source: hosts.source.ip, target: hosts.target.ip, targetName: hosts.target.name,
-        port, protocol: document.querySelector('input[name="protocol"]:checked').value,
-        direction: document.querySelector('input[name="direction"]:checked').value, duration: Number($("duration").value),
-        limitMbps: Number($("rate").value), timestamp: new Date().toISOString(), startedAt: performance.now()
-      };
-      $("testSettings").disabled = true;
-      setHostsDisabled(true);
-      $("runButton").classList.add("running");
-      $("runButton").replaceChildren(icon("Square"), Object.assign(document.createElement("span"), {textContent: "Stop simulation"}));
-      timer = setInterval(updateSimulation, 150);
-      updateSimulation();
-    });
-    $("port").addEventListener("input", () => { $("port").setCustomValidity(""); updateRouteControls(); });
-    document.querySelectorAll('input[name="protocol"], input[name="direction"]').forEach(input => input.addEventListener("change", updateRouteControls));
-    $("rate").addEventListener("input", () => { $("rateValue").textContent = `${$("rate").value} Mbit/s`; });
-    document.querySelectorAll("[data-chart-mode]").forEach((button) => button.addEventListener("click", () => {
-      $("chart").dataset.chart = button.dataset.chartMode;
-      document.querySelectorAll("[data-chart-mode]").forEach((item) => item.setAttribute("aria-pressed", item === button));
-      $("plotTooltip").hidden = true;
-    }));
-    $("showRealTest").addEventListener("click", () => {
-      if (timer !== null) stopSimulation(true);
-      result = realTest;
-      restoreResultHosts();
-      renderResult();
-    });
-    $("downloadResult").addEventListener("click", () => {
-      const {startedAt, ...exported} = result;
-      const blob = new Blob([JSON.stringify(exported, null, 2)], {type: "application/json"});
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = `watch.me-${result.origin}-network-test.json`;
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-    });
-    $("pillGrid").addEventListener("pointermove", (event) => {
-      const cell = event.target.closest(".pill");
-      const tooltip = $("plotTooltip");
-      const index = cell ? Number(cell.dataset.sample) : -1;
-      if (index < 0 || result.samples[index] === undefined) { tooltip.hidden = true; return; }
-      const rect = $("chart").getBoundingClientRect();
-      tooltip.hidden = false;
-      tooltip.textContent = `${index + 1} s · ${number(result.samples[index])} Mbit/s${result.origin === "measured" ? " · sent" : " · simulated"}`;
-      const half = tooltip.offsetWidth / 2;
-      tooltip.style.left = `${Math.max(half + 8, Math.min(rect.width - half - 8, event.clientX - rect.left))}px`;
-      tooltip.style.top = `${event.clientY - rect.top - 10}px`;
-    });
-    $("pillGrid").addEventListener("pointerleave", () => { $("plotTooltip").hidden = true; });
-    const hostPickers = ["source", "target"].map(bindHostPicker);
-    updateRouteControls();
-    window.addEventListener("pagehide", () => { clearInterval(timer); });
-    new ResizeObserver(resizeChart).observe($("plotArea"));
-    resizeChart();
-    renderResult();
-  </script>
+  <script type="module" src="/assets/network-test.js?v=real-speed-test-1"></script>
 </body>
 </html>

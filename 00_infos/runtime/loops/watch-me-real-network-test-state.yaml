@@ -1,0 +1,33 @@
+sprint: watch-me-real-network-test
+status: implementing
+objective: Replace the speed-test simulation with bounded local-origin iperf3 tests and an explicitly inferred topology path.
+branch: codex/seed-endpoint-layout
+previous_sprint: watch-me-rebrand
+scope:
+  - Local Mac as the only test origin; explicit user-started traffic only
+  - Async bounded iperf3 execution, cancellation and persisted results in existing SQLite
+  - Real throughput UI and read-only copy of topology with inferred path highlighting
+  - Regression tests and isolated loopback verification without LAN stress tests
+decisions:
+  - User confirmed local Mac origin on 2026-11-09.
+  - No installation, downloads, remote agents, switch configuration or automatic traffic tests.
+  - Missing, failed or interrupted measurements remain unknown; no synthetic samples or historical fixtures.
+  - Topology-derived paths are not packet traces and never presented as verified forwarding paths.
+  - Preserve existing inventory, credentials, port alert policies and saved map positions.
+  - Screenshot with requested UI removals has not been received; do not guess the crossed-out controls.
+orchestration:
+  backend_worker: watch_me/network_test.py and isolated execution/storage tests
+  path_worker: watch_me/network_path.py and topology/source-resolution tests
+  parent: API integration, real-data UI, regression review, live readiness and documentation
+infrastructure_note: Referenced infra--ci-cd sprint blueprint and model-alias files are unavailable on this host; scoped local state records the work and verification.
+next_actions:
+  - Run independent review of the verified implementation checkpoint.
+  - Restart loopback-only app and verify readiness without launching a LAN load test.
+  - Record remaining remote acceptance and screenshot limitations.
+checks:
+  python: 656 passed, including six real one-second 1-Mbit/s loopback-only runs
+  javascript: 102 passed, zero skipped, including offline browser fixtures
+  local_source: verified route-selected en0 address with complete local-IP/broadcast exclusions
+  backup: data/backups/watch.me-backup-20261109T120048Z-0480302a.tar.gz
+  independent_review: pending
+  live_restart: pending

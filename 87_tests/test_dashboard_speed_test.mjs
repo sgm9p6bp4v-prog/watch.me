@@ -8,7 +8,7 @@ const html = read("../web/index.html");
 const css = read("../web/styles.css");
 const source = read("../web/app.js");
 const preview = read("../watch_me/previews/network-test.html");
-const previewScript = preview.match(/<script>([\s\S]*?)<\/script>/)[1];
+const previewScript = read("../watch_me/previews/network-test.js");
 const dialogHelpers = source.slice(source.indexOf("let speedTestReturnFocus = null;"), source.indexOf("function setClearAllConfirmationOpen("));
 const origin = "http://127.0.0.1:5173";
 
@@ -119,7 +119,10 @@ function previewHarness(embedded) {
     performance: { now: () => 0 }, setInterval() {}, clearInterval() {}, setTimeout() {},
     ResizeObserver: class { observe() {} }
   });
-  vm.runInContext(previewScript, context);
+  const bootstrap = previewScript.slice(0, previewScript.indexOf("/*"));
+  const resolve = previewScript.slice(previewScript.indexOf("function resolveHost("), previewScript.indexOf("function selection("));
+  const picker = previewScript.slice(previewScript.indexOf("function bindTargetPicker("), previewScript.indexOf("const targetPicker="));
+  vm.runInContext(bootstrap + '\nconst $=id=>document.getElementById(id); const hostCatalog=[{name:"QLab B",ip:"192.168.0.8"}]; function updateControls(){} function requestPathSoon(){}\n' + resolve + picker + '\nbindTargetPicker();', context);
   const keydown = (element, key = "Escape") => h.document.fire("keydown", element.fire("keydown", { key }));
   return { ...h, context, messages, keydown };
 }
@@ -259,6 +262,7 @@ test("a queued close event cannot unload a rapidly reopened preview", () => {
 
 test("embedded preview hides only its navigation and reserves close-button clearance", () => {
   assert.equal([...preview.matchAll(/<script\b/g)].length, 1);
+  assert.match(preview, /src="\/assets\/network-test\.js/);
   assert.match(preview, /body\.is-embedded \.topbar\s*{\s*display:\s*none;/);
   assert.match(preview, /body\.is-embedded main\s*{\s*padding-top:\s*56px;/);
   const standalone = previewHarness(false), embedded = previewHarness(true);
@@ -267,12 +271,12 @@ test("embedded preview hides only its navigation and reserves close-button clear
   standalone.document.fire("keydown", { key: "Escape" });
   assert.equal(standalone.messages.length, 0);
   assert.equal(embedded.context.resolveHost("QLab B").ip, "192.168.0.8");
-  assert.equal(vm.runInContext("realTest.bytes", embedded.context), 62521344);
-  assert.equal(vm.runInContext("result.origin", embedded.context), "measured");
+  assert.doesNotMatch(previewScript, /const realTest|updateSimulation/);
+  assert.match(preview, /id="source"[^>]*readonly/);
 });
 
 test("first Escape closes an open combobox, second Escape requests parent closure", () => {
-  for (const id of ["source", "target"]) {
+  for (const id of ["target"]) {
     const h = previewHarness(true), input = h.get(id), menu = h.get(id + "Options");
     input.focus();
     assert.equal(menu.hidden, false);

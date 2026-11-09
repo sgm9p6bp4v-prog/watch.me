@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+from ipaddress import IPv4Address
+import logging
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -23,6 +25,8 @@ from .snmp_live import SnmpSeedConfig, discover_seed
 from .state import WatchMeState
 from .storage import default_database_url
 from .persistence_merge import ConcurrentStateError
+from .network_test import NetworkTestError, NetworkTestService, TestRequest
+from .network_path import build_network_path, get_local_source
 
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -38,12 +42,19 @@ poller_supervisor = PollerSupervisor(state, ROOT_DIR)
 subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
 seed_configs: dict[str, SnmpSeedConfig] = {}
 poll_lock = asyncio.Lock()
+network_test_service: NetworkTestService | None = None
 
 
 @app.exception_handler(ConcurrentStateError)
 async def concurrent_edit(_request, exc: ConcurrentStateError) -> JSONResponse:
     state.reload()
     return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+
+@app.exception_handler(NetworkTestError)
+async def speed_test_error(_request, exc: NetworkTestError) -> JSONResponse:
+    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail},
+                        headers={"Cache-Control": "no-store"})
 
 
 class SnmpSeedRequest(BaseModel):
@@ -122,13 +133,27 @@ def load_persisted_seed_configs() -> int:
 
 @app.on_event("startup")
 async def startup() -> None:
+    global network_test_service
     state.reload()
     load_persisted_seed_configs()
+    if state.store is not None:
+        candidate = NetworkTestService(state.store.engine)
+        try:
+            await candidate.start()
+        except Exception:
+            logging.getLogger(__name__).exception("Speed test service unavailable; monitoring remains active")
+            await candidate.shutdown()
+        else:
+            network_test_service = candidate
     await poller_supervisor.start()
 
 
 @app.on_event("shutdown")
 async def shutdown() -> None:
+    global network_test_service
+    if network_test_service is not None:
+        await network_test_service.shutdown()
+        network_test_service = None
     await poller_supervisor.stop()
 
 
@@ -172,6 +197,91 @@ async def device_history(device_id: str, response: Response) -> dict[str, Any]:
     if result is None:
         raise HTTPException(status_code=404, detail="Device not found")
     return result
+
+
+def _speed_test_service() -> NetworkTestService:
+    if network_test_service is None:
+        raise HTTPException(status_code=503, detail="Speed test service is unavailable")
+    return network_test_service
+
+
+def _require_local_speed_test(request: Request) -> None:
+    if request.url.hostname not in {"127.0.0.1", "localhost", "::1"}:
+        raise HTTPException(status_code=403, detail="Speed tests are available only on this Mac")
+    origin = request.headers.get("origin")
+    if origin and origin not in {"http://127.0.0.1:5173", "http://localhost:5173"}:
+        raise HTTPException(status_code=403, detail="Cross-origin speed tests are not allowed")
+
+
+@app.get("/api/network-tests/config")
+async def network_test_config(response: Response) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    service = _speed_test_service()
+    state.reload()
+    targets = {}
+    for device in state.devices:
+        try:
+            address = IPv4Address(device.get("ip", ""))
+            TestRequest(target=str(address))
+        except (ValueError, TypeError):
+            continue
+        targets.setdefault(str(address), {
+            "name": str(device.get("name") or address), "ip": str(address),
+            "device_id": device["id"], "status": device.get("status", "unknown"),
+        })
+    return {
+        **await service.capabilities(),
+        "targets": sorted(targets.values(), key=lambda item: (item["name"].casefold(), item["ip"])),
+        "runs": service.list_runs(),
+    }
+
+
+@app.get("/api/network-tests/path")
+async def network_test_path(target: str, response: Response) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        validated = TestRequest(target=target)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Enter a private unicast IPv4 destination") from None
+    source = await get_local_source(validated.target)
+    state.reload()
+    return {
+        **build_network_path(state.devices, state.links, source, validated.target),
+        "source": source,
+    }
+
+
+@app.get("/api/network-tests")
+async def network_test_history(response: Response) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    return {"runs": _speed_test_service().list_runs()}
+
+
+@app.post("/api/network-tests", status_code=201)
+async def start_network_test(payload: TestRequest, request: Request) -> dict[str, Any]:
+    _require_local_speed_test(request)
+    try:
+        return await _speed_test_service().start_test(payload)
+    except NetworkTestError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
+
+
+@app.get("/api/network-tests/{test_id}")
+async def network_test_result(test_id: str, response: Response) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    result = _speed_test_service().get(test_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Speed test not found")
+    return result
+
+
+@app.post("/api/network-tests/{test_id}/cancel")
+async def cancel_network_test(test_id: str, request: Request) -> dict[str, Any]:
+    _require_local_speed_test(request)
+    try:
+        return await _speed_test_service().cancel(test_id)
+    except NetworkTestError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
 
 
 @app.post("/api/poll")
@@ -379,6 +489,12 @@ async def events_socket(websocket: WebSocket) -> None:
         pass
     finally:
         subscribers.discard(queue)
+
+
+@app.get("/assets/network-test.js", include_in_schema=False)
+async def network_test_script() -> FileResponse:
+    return FileResponse(Path(__file__).with_name("previews") / "network-test.js",
+                        media_type="text/javascript", headers={"Cache-Control": "no-store"})
 
 
 app.mount("/assets", StaticFiles(directory=WEB_DIR), name="assets")
