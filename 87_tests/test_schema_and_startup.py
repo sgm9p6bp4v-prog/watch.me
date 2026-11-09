@@ -56,3 +56,5 @@ def test_launch_and_backup_scripts_never_install_or_download():
         assert "pip install" not in source
         assert "-m venv" not in source
         assert "127.0.0.1" in source if name == "run_watch.me.sh" else True
+        if name == "run_watch.me.sh":
+            assert "--timeout-graceful-shutdown 15" in source

@@ -1,5 +1,5 @@
 sprint: watch-me-real-network-test
-status: implementing
+status: awaiting_user_input
 objective: Replace the speed-test simulation with bounded local-origin iperf3 tests and an explicitly inferred topology path.
 branch: codex/seed-endpoint-layout
 previous_sprint: watch-me-rebrand
@@ -21,13 +21,19 @@ orchestration:
   parent: API integration, real-data UI, regression review, live readiness and documentation
 infrastructure_note: Referenced infra--ci-cd sprint blueprint and model-alias files are unavailable on this host; scoped local state records the work and verification.
 next_actions:
-  - Run independent review of the verified implementation checkpoint.
-  - Restart loopback-only app and verify readiness without launching a LAN load test.
-  - Record remaining remote acceptance and screenshot limitations.
+  - Receive the marked-up screenshot and remove the exact UI elements requested.
+  - Run remote acceptance only after the intended LAN and QLab B iperf3 server are ready and the user explicitly starts the test.
+  - Resolve missing endpoint IP/source identity before expecting an inferred route highlight; do not guess attachments.
 checks:
   python: 658 passed, including six real one-second 1-Mbit/s loopback-only runs
   javascript: 105 passed, zero skipped, including offline browser fixtures
   local_source: verified route-selected en0 address with complete local-IP/broadcast exclusions
   backup: data/backups/watch.me-backup-20261109T120048Z-0480302a.tar.gz
-  independent_review: four P2 findings fixed with regressions; follow-up review pending
-  live_restart: pending
+  independent_review: four P2 findings fixed; follow-up backend/frontend reviews report no remaining scoped P1/P2
+  live_restart: verified loopback API, polling alive, iperf3 available, schema 0006, zero remote tests
+  data_preservation: verified 79 device IDs/layouts, 12 encrypted credentials, 32 MAC labels, 6 device labels, port policies and master key unchanged
+  live_browser: verified real capabilities, 79 topology nodes, exact 40px margins, no browser errors or API writes
+  report: 90_reports/watch-me-real-network-tests-2026-11-09.md
+pending_input:
+  - The screenshot with red crosses has not been attached; exact UI removal scope is unknown.
+  - Remote LAN throughput validation has not been authorized or executed automatically.

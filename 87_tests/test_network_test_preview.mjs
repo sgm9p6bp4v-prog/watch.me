@@ -228,7 +228,11 @@ test("browser verifies real API flow, map copy and narrow view without generatin
         if(url.pathname==="/api/network-tests/config")return route.fulfill({json:config});
         if(url.pathname==="/api/network-tests/path")return route.fulfill({json:graph});
         if(url.pathname==="/api/network-tests"&&method==="POST") {
-          writes.push(route.request().postDataJSON());record=run("running");record.samples=[{start:0,end:1,seconds:1,sent_bps:25000000,received_bps:null}];
+          const request=route.request().postDataJSON();writes.push(request);record=run("running");record.request={...record.request,...request};record.samples=[{start:0,end:1,seconds:1,sent_bps:25000000,received_bps:null}];
+          if(request.direction==="both") {
+            record.directions.send={samples:record.samples,summary:{received_bps:24000000,received_bytes:3000000,seconds:1}};
+            record.directions.receive={samples:[{start:0,end:1,seconds:1,sent_bps:null,received_bps:20000000}],summary:{received_bps:20000000,received_bytes:2500000,seconds:1}};
+          }
           return route.fulfill({json:record});
         }
         if(url.pathname.endsWith("/cancel")){record={...record,status:"cancelled"};return route.fulfill({json:record});}
@@ -255,6 +259,13 @@ test("browser verifies real API flow, map copy and narrow view without generatin
       await page.getByRole("button",{name:"Stop test",exact:true}).click();
       await page.waitForFunction(()=>document.querySelector("#resultStatus").textContent==="Stopped");
       assert.equal(await page.locator("#historyRows .history-open").isDisabled(),false);
+      await page.getByRole("radio",{name:"Both",exact:true}).check();
+      await page.getByRole("button",{name:"Start test",exact:true}).click();
+      await page.getByRole("button",{name:"Receive",exact:true}).click();
+      await page.waitForFunction(()=>document.querySelector("#receivedRate").textContent==="20.00");
+      assert.equal(writes[1].direction,"both");
+      await page.getByRole("button",{name:"Stop test",exact:true}).click();
+      await page.waitForFunction(()=>document.querySelector("#resultStatus").textContent==="Stopped");
       assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
       await page.screenshot({path:resolve(process.env.WATCH_ME_BROWSER_PROOF_DIR,"real-speed-test-"+width+".png"),fullPage:true});
       assert.deepEqual(errors,[]);await page.close();

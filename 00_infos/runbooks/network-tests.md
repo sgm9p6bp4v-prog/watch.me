@@ -17,6 +17,8 @@ Defaults: TCP, send, 10 seconds, target rate 50 Mbit/s, port 5201. The rate is a
 
 Connect timeout is 3 seconds. Receive/bidirectional tests additionally use a 5-second receive-idle timeout. All modes have a duration-plus-12-second watchdog and a bounded terminate/kill fallback. The production API rejects local/self destinations, public addresses, multicast, potential `.0`/`.255` broadcasts, and broadcasts derived from the Mac's configured subnets. Loopback is enabled only in isolated tests, never through the application API.
 
+The standard launch script bounds Uvicorn's request/WebSocket shutdown wait to 15 seconds before application cleanup. This avoids indefinitely waiting on an idle event-stream handler when restarting the local server.
+
 ## Data Integrity
 
 - Per-second chart samples come from iperf3 JSON streaming, with explicit sender/receiver roles. Chart buckets show measured interval peaks, not generated data.
