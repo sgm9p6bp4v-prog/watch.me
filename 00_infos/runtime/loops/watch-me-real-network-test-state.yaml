@@ -25,9 +25,9 @@ next_actions:
   - Restart loopback-only app and verify readiness without launching a LAN load test.
   - Record remaining remote acceptance and screenshot limitations.
 checks:
-  python: 656 passed, including six real one-second 1-Mbit/s loopback-only runs
-  javascript: 102 passed, zero skipped, including offline browser fixtures
+  python: 658 passed, including six real one-second 1-Mbit/s loopback-only runs
+  javascript: 105 passed, zero skipped, including offline browser fixtures
   local_source: verified route-selected en0 address with complete local-IP/broadcast exclusions
   backup: data/backups/watch.me-backup-20261109T120048Z-0480302a.tar.gz
-  independent_review: pending
+  independent_review: four P2 findings fixed with regressions; follow-up review pending
   live_restart: pending

@@ -44,6 +44,7 @@ function harness(options={}) {
   for(const [id,value] of Object.entries({source:"Mac watch.me",target:"192.168.0.8",port:"5201",duration:"10",rate:"50"}))get(id).value=value;
   get("targetOptions").hidden=true;get("chart").dataset.chart="pills";
   const protocol={value:"TCP"},direction={value:"send"};
+  const resultButtons=["send","receive"].map(value=>{const button=get(value+"ResultButton");button.dataset.resultDirection=value;return button;});
   const window={parent:null,location:{origin:"http://watch-me.test"},listeners:{},addEventListener(n,fn){(this.listeners[n]??=[]).push(fn);}};
   window.parent=window;
   const context=vm.createContext({
@@ -51,7 +52,7 @@ function harness(options={}) {
     URL:{createObjectURL:()=>"blob:fixture",revokeObjectURL(){}},
     setTimeout:fn=>{const id=++nextTimer;timers.set(id,fn);return id;},clearTimeout:id=>timers.delete(id),
     ResizeObserver:class{observe(){}},
-    document:{getElementById:get,createElement:()=>new Element(),createElementNS:()=>new Element(),createTextNode:text=>({textContent:text}),querySelectorAll:selector=>selector==="#historyRows .history-open"?get("historyRows").children.flatMap(row=>row.children[0]?.children||[]).filter(child=>child.className==="history-open"):[],querySelector:s=>s.includes("protocol")?protocol:direction,addEventListener(){},body:new Element(),get activeElement(){return activeElement;}},
+    document:{getElementById:get,createElement:()=>new Element(),createElementNS:()=>new Element(),createTextNode:text=>({textContent:text}),querySelectorAll:selector=>selector==="#historyRows .history-open"?get("historyRows").children.flatMap(row=>row.children[0]?.children||[]).filter(child=>child.className==="history-open"):selector==="[data-result-direction]"?resultButtons:[],querySelector:s=>s.includes("protocol")?protocol:direction,addEventListener(){},body:new Element(),get activeElement(){return activeElement;}},
     fetch:async(path,request={})=>{
       requests.push({path,...request});
       let data,status=200;
@@ -61,7 +62,10 @@ function harness(options={}) {
       else if(path==="/api/network-tests"&&request.method==="POST") {
         if(options.startError){data={detail:"server busy"};status=409;}
         else {serverRun=run();serverRun.request=JSON.parse(request.body);data=serverRun;}
-      } else if(path.endsWith("/cancel")){serverRun={...serverRun,status:"cancelled"};data=serverRun;}
+      } else if(path.endsWith("/cancel")){
+        if(options.cancelResponse)await options.cancelResponse;
+        serverRun={...serverRun,status:"cancelled"};data=serverRun;
+      }
       else if(path==="/api/network-tests") {
         if(options.historyError){data={detail:"history unavailable"};status=503;}
         else data={runs:requests.some(r=>r.method==="POST")?[serverRun]:[]};
@@ -164,6 +168,46 @@ test("offline initialization remains retryable and never starts traffic",async()
   options.offline=false;await h.context.initialize();
   assert.equal(h.get("runButton").disabled,false);
   assert.equal(h.requests.some(r=>r.method==="POST"),false);
+});
+
+test("duplicate host names retain the exact selected destination IP",async()=>{
+  const h=harness({config:{targets:[{name:"Twin",ip:"192.168.0.7"},{name:"Twin",ip:"192.168.0.8"}]}});
+  await h.flush();h.get("target").value="Twin";h.get("target").focus();h.get("targetOptions").children[1].click();
+  assert.equal(h.context.resolveHost("Twin").ip,"192.168.0.8");
+  await h.context.submitTest({preventDefault(){}});
+  assert.equal(JSON.parse(h.requests.find(r=>r.method==="POST").body).target,"192.168.0.8");
+  h.get("target").value="Twin";h.get("target").disabled=false;h.get("target").fire("input");
+  assert.equal(h.context.resolveHost("Twin"),null);
+});
+
+test("late cancellation keeps operation ownership until its response settles",async()=>{
+  let finish;
+  const h=harness({cancelResponse:new Promise(resolve=>{finish=resolve;})});await h.flush();
+  await h.context.submitTest({preventDefault(){}});
+  const cancelling=h.context.submitTest({preventDefault(){}});await h.flush();
+  h.setRun(run("succeeded"));await h.context.pollActive();
+  assert.equal(h.read("pending"),true);
+  assert.equal(h.get("runButton").disabled,true);
+  await h.context.submitTest({preventDefault(){}});
+  assert.equal(h.requests.filter(r=>r.path==="/api/network-tests"&&r.method==="POST").length,1);
+  finish();await cancelling;
+  assert.equal(h.read("pending"),false);
+  await h.context.submitTest({preventDefault(){}});
+  assert.equal(h.read("activeTestId"),"test-1");
+});
+
+test("bidirectional results expose independent send and receive measurements",async()=>{
+  const h=harness();await h.flush();h.direction.value="both";await h.context.submitTest({preventDefault(){}});
+  const result=run("succeeded");result.request.direction="both";
+  result.directions.send={samples:[{start:0,end:1,sent_bps:10000000,received_bps:null}],summary:{received_bps:9000000,received_bytes:1125000,seconds:1}};
+  result.directions.receive={samples:[{start:0,end:1,sent_bps:null,received_bps:20000000}],summary:{received_bps:20000000,received_bytes:2500000,seconds:1}};
+  h.setRun(result);await h.context.pollActive();
+  assert.equal(h.get("resultDirectionTabs").hidden,false);
+  assert.equal(h.get("receivedRate").textContent,"9.00");
+  h.get("receiveResultButton").click();
+  assert.equal(h.get("receivedRate").textContent,"20.00");
+  assert.match(h.get("receivedRateLabel").textContent,/receive direction/);
+  assert.match(h.get("historyRows").children[0].children[3].textContent,/Send 9.00 \/ Receive 20.00/);
 });
 
 test("browser verifies real API flow, map copy and narrow view without generating network traffic",{

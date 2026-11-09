@@ -21,7 +21,7 @@ Connect timeout is 3 seconds. Receive/bidirectional tests additionally use a 5-s
 
 - Per-second chart samples come from iperf3 JSON streaming, with explicit sender/receiver roles. Chart buckets show measured interval peaks, not generated data.
 - Summary throughput/bytes use the receiver's reported summary, independently from sender intervals. Missing measurements remain `n/a`; failed, cancelled and interrupted tests are not completed results.
-- Bidirectional results are stored separately under `directions.send` and `directions.receive`. The current chart and metrics label the send direction explicitly; JSON export retains both.
+- Bidirectional results are stored separately under `directions.send` and `directions.receive`. A Send/Receive result selector changes the chart and metrics; history lists both independently, and JSON export retains both.
 - Real results are stored in `network_test_runs` in the existing SQLite database, separately from inventory snapshots. Last 100 records are retained; history displays the latest 20. Raw final JSON is retained when available.
 - Service startup marks unfinished records interrupted; it never resumes or repeats a traffic test. A host file lock prevents competing service owners for the same database. Database errors fail closed before a new client can launch.
 - Existing online database backup includes network-test history. Migration `0006_network_tests` is additive; its downgrade drops only network-test history.

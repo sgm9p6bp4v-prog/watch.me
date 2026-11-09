@@ -48,7 +48,7 @@ def api(monkeypatch):
     return module
 
 
-def request(api, path, method="GET", payload=None, origin=None, host="127.0.0.1:5173"):
+def request(api, path, method="GET", payload=None, origin=None, host="127.0.0.1:5173", client_host="127.0.0.1"):
     async def run():
         messages = []
         body = json.dumps(payload).encode() if payload is not None else b""
@@ -63,7 +63,7 @@ def request(api, path, method="GET", payload=None, origin=None, host="127.0.0.1:
         await api.app({"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
                        "method": method, "scheme": "http", "path": route, "raw_path": route.encode(),
                        "query_string": query.encode(), "headers": headers,
-                       "client": ("127.0.0.1", 1234), "server": ("127.0.0.1", 5173)}, receive, send)
+                       "client": (client_host, 1234), "server": ("127.0.0.1", 5173)}, receive, send)
         return messages[0]["status"], json.loads(b"".join(m.get("body", b"") for m in messages[1:]))
     return asyncio.run(run())
 
@@ -102,6 +102,12 @@ def test_foreign_origins_cannot_generate_or_cancel_traffic(api, path):
 
 def test_rebinding_host_is_rejected(api):
     assert request(api, "/api/network-tests", "POST", {"target": "192.168.0.8"}, host="foreign.example:5173")[0] == 403
+
+
+@pytest.mark.parametrize("path", ["/api/network-tests", "/api/network-tests/known/cancel"])
+def test_spoofed_local_host_does_not_authorize_a_remote_peer(api, path):
+    assert request(api, path, "POST", {"target": "192.168.0.8"}, client_host="192.168.0.20")[0] == 403
+    assert api.network_test_service.started == api.network_test_service.cancelled == []
 
 
 def test_history_missing_results_and_unavailable_service_are_truthful(api):

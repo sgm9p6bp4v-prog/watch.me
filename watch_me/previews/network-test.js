@@ -77,6 +77,7 @@ const finite = value => typeof value === "number" && Number.isFinite(value);
 const displayNumber = (value, digits=2) => finite(value) ? number(value,digits) : "n/a";
 let currentRun=null, activeTestId=null, pollTimer=null, retryTimer=null, pending=false, capabilities=null, pageClosed=false;
 let hostCatalog=[], history=[], contextGeneration=0, contextTimer=null, resultGeneration=0;
+let selectedTarget=null, operationGeneration=0, displayDirection="send";
 let pathData=null, pathView=null, pathDrag=null;
 let cols=32, cells=[];
 const rows=8;
@@ -98,6 +99,7 @@ async function api(path, options={}) {
 }
 function resolveHost(value) {
   const text=String(value).trim();
+  if(selectedTarget&&text===selectedTarget.name)return selectedTarget;
   const matches=hostCatalog.filter(host=>host.name.toLowerCase()===text.toLowerCase()||host.ip===text);
   if(matches.length===1) return matches[0];
   const parts=text.split(".");
@@ -159,7 +161,7 @@ function bindTargetPicker() {
     input.removeAttribute("aria-activedescendant");active=-1;
   }
   function choose(host) {
-    if(host) input.value=host.name;
+    if(host) {selectedTarget=host;input.value=host.name;}
     close();updateControls();requestPathSoon();
   }
   function open() {
@@ -188,7 +190,7 @@ function bindTargetPicker() {
     menu.hidden=false;active=-1;input.setAttribute("aria-expanded","true");toggle.setAttribute("aria-expanded","true");
   }
   input.addEventListener("focus",open);
-  input.addEventListener("input",()=>{input.setCustomValidity("");updateControls();requestPathSoon();open();});
+  input.addEventListener("input",()=>{selectedTarget=null;input.setCustomValidity("");updateControls();requestPathSoon();open();});
   input.addEventListener("keydown",event=>{
     if(event.key==="Escape"&&!menu.hidden) {event.preventDefault();close();}
     else if(["ArrowDown","ArrowUp"].includes(event.key)) {
@@ -207,11 +209,11 @@ function bindTargetPicker() {
 const targetPicker=bindTargetPicker();
 
 function chartData(run) {
-  const chosen=run?.request?.direction==="both" ? run.directions?.send : run;
+  const chosen=run?.request?.direction==="both" ? run.directions?.[displayDirection] : run;
   const samples=Array.isArray(chosen?.samples) ? chosen.samples : [];
   const receiver=samples.some(sample=>finite(sample.received_bps));
   return {samples,summary:chosen?.summary||{},role:receiver?"receiver":"sender",
-    key:receiver?"received_bps":"sent_bps",note:run?.request?.direction==="both"?" · send direction":""};
+    key:receiver?"received_bps":"sent_bps",note:run?.request?.direction==="both"?" · "+displayDirection+" direction":""};
 }
 function drawChart() {
   const data=chartData(currentRun), duration=currentRun?.request?.duration||Number($("duration").value);
@@ -259,6 +261,8 @@ function resizeChart() {
 function renderResult() {
   const data=chartData(currentRun), summary=data.summary, request=currentRun?.request;
   const status=currentRun?.status||"empty";
+  $("resultDirectionTabs").hidden=request?.direction!=="both";
+  document.querySelectorAll("[data-result-direction]").forEach(button=>button.setAttribute("aria-pressed",String(button.dataset.resultDirection===displayDirection)));
   $("resultStatus").dataset.state=status;
   $("resultStatus").textContent=statusNames[status]||"Not run";
   const latest=data.samples.filter(sample=>finite(sample[data.key])).at(-1);
@@ -286,13 +290,15 @@ function renderResult() {
 function renderHistory() {
   $("historyCount").textContent=history.length+" tests";
   const nodes=history.map(run=>{
-    const row=document.createElement("tr"), request=run.request||{}, summary=chartData(run).summary;
+    const row=document.createElement("tr"), request=run.request||{}, summary=run.summary||{};
     const first=document.createElement("td"), button=document.createElement("button");
     button.type="button";button.className="history-open";button.append(icon("ArrowRight"),document.createTextNode(request.target||"Unknown"));
     button.disabled=Boolean(activeTestId)||pending;
     button.addEventListener("click",()=>selectRun(run.id));
     first.append(button);row.append(first);
-    [new Date(run.created_at).toLocaleString("en-GB"),(request.protocol||"")+" · "+(directions[request.direction]||""),displayNumber(finite(summary.received_bps)?summary.received_bps/1e6:null)+" Mbit/s",displayNumber(summary.seconds)+" s",statusNames[run.status]||run.status].forEach(value=>{
+    const received=request.direction==="both" ? "Send "+displayNumber(finite(run.directions?.send?.summary?.received_bps)?run.directions.send.summary.received_bps/1e6:null)+" / Receive "+displayNumber(finite(run.directions?.receive?.summary?.received_bps)?run.directions.receive.summary.received_bps/1e6:null) : displayNumber(finite(summary.received_bps)?summary.received_bps/1e6:null);
+    const seconds=request.direction==="both" ? "Send "+displayNumber(run.directions?.send?.summary?.seconds)+" / Receive "+displayNumber(run.directions?.receive?.summary?.seconds) : displayNumber(summary.seconds);
+    [new Date(run.created_at).toLocaleString("en-GB"),(request.protocol||"")+" · "+(directions[request.direction]||""),received+" Mbit/s",seconds+" s",statusNames[run.status]||run.status].forEach(value=>{
       const cell=document.createElement("td");cell.textContent=value;row.append(cell);
     });
     return row;
@@ -330,7 +336,7 @@ async function pollActive() {
     currentRun=run;
     $("testStatusNote").textContent="";
     if(!activeStatuses.has(run.status)) {
-      activeTestId=null;pending=false;
+      activeTestId=null;
       updateControls();
     }
     renderResult();
@@ -340,30 +346,37 @@ async function pollActive() {
 }
 async function submitTest(event) {
   event.preventDefault();if(pending)return;
+  const operation=++operationGeneration;
   if(activeTestId) {
+    const cancellingId=activeTestId;
     pending=true;updateControls();
     try {
-      const run=await api("/api/network-tests/"+encodeURIComponent(activeTestId)+"/cancel",{method:"POST"});
+      const run=await api("/api/network-tests/"+encodeURIComponent(cancellingId)+"/cancel",{method:"POST"});
+      if(operation!==operationGeneration||(activeTestId&&activeTestId!==cancellingId))return;
       currentRun=run;
       if(!activeStatuses.has(run.status))activeTestId=null;
       showError();renderResult();await refreshHistorySafely();
-    }catch(error){showError(error.message);}
-    finally{pending=false;updateControls();schedulePoll();}
+    }catch(error){if(operation===operationGeneration)showError(error.message);}
+    finally{if(operation===operationGeneration){pending=false;updateControls();schedulePoll();}}
     return;
   }
   if(!capabilities?.available){showError("The speed test service is unavailable");return;}
   const picked=selection();
   if(!picked.host){$("target").setCustomValidity("Select a host or enter a valid IPv4 address.");$("target").reportValidity();return;}
   if(!Number.isInteger(picked.port)||picked.port<1||picked.port>65535){$("port").setCustomValidity("Enter a port between 1 and 65535.");$("port").reportValidity();return;}
-  pending=true;resultGeneration++;currentRun=null;showError();targetPicker.close();updateControls();renderResult();
+  pending=true;resultGeneration++;displayDirection="send";currentRun=null;showError();targetPicker.close();updateControls();renderResult();
   try {
     const run=await api("/api/network-tests",{method:"POST",headers:{"Content-Type":"application/json"},
       body:JSON.stringify({target:picked.host.ip,port:picked.port,protocol:picked.protocol,direction:picked.direction,duration:picked.duration,rate_mbps:picked.rate_mbps})});
+    if(operation!==operationGeneration){
+      if(activeStatuses.has(run.status))fetch("/api/network-tests/"+encodeURIComponent(run.id)+"/cancel",{method:"POST",keepalive:true}).catch(()=>{});
+      return;
+    }
     currentRun=run;activeTestId=activeStatuses.has(run.status)?run.id:null;
     if(run.source)setSource(run.source);
     await refreshHistorySafely();refreshPath();
-  }catch(error){showError(error.message);}
-  finally{pending=false;updateControls();renderResult();schedulePoll();}
+  }catch(error){if(operation===operationGeneration)showError(error.message);}
+  finally{if(operation===operationGeneration){pending=false;updateControls();renderResult();schedulePoll();}}
 }
 
 function setMapView(view) {
@@ -448,6 +461,9 @@ document.querySelectorAll("[data-chart-mode]").forEach(button=>button.addEventLi
   $("plotTooltip").hidden=true;
   if(button.dataset.chartMode==="map"){if(!pathData)refreshPath();else fitPath();}else resizeChart();
 }));
+document.querySelectorAll("[data-result-direction]").forEach(button=>button.addEventListener("click",()=>{
+  displayDirection=button.dataset.resultDirection;renderResult();
+}));
 $("downloadResult").addEventListener("click",()=>{
   if(!currentRun||activeStatuses.has(currentRun.status))return;
   const blob=new Blob([JSON.stringify(currentRun,null,2)],{type:"application/json"});
@@ -461,7 +477,7 @@ $("pillGrid").addEventListener("pointermove",event=>{
 });
 $("pillGrid").addEventListener("pointerleave",()=>{$("plotTooltip").hidden=true;});
 window.addEventListener("pagehide",()=>{
-  pageClosed=true;clearTimeout(pollTimer);clearTimeout(contextTimer);clearTimeout(retryTimer);contextGeneration++;resultGeneration++;
+  pageClosed=true;clearTimeout(pollTimer);clearTimeout(contextTimer);clearTimeout(retryTimer);contextGeneration++;resultGeneration++;operationGeneration++;
   if(activeTestId)fetch("/api/network-tests/"+encodeURIComponent(activeTestId)+"/cancel",{method:"POST",keepalive:true}).catch(()=>{});
 });
 new ResizeObserver(resizeChart).observe($("plotArea"));
@@ -476,7 +492,7 @@ async function initialize() {
     renderHistory();
     if(active) {activeTestId=active.id;currentRun=await api("/api/network-tests/"+encodeURIComponent(active.id));}
     else if(history.length)currentRun=await api("/api/network-tests/"+encodeURIComponent(history[0].id));
-    if(currentRun?.request?.target)$("target").value=resolveHost(currentRun.request.target)?.name||currentRun.request.target;
+    if(currentRun?.request?.target){selectedTarget=resolveHost(currentRun.request.target);$("target").value=selectedTarget?.name||currentRun.request.target;}
     renderHistory();updateControls();renderResult();await refreshPath();schedulePoll();
   }catch(error){
     showError(error.message);$("iperfVersion").textContent="Service unavailable";updateControls();schedulePoll();

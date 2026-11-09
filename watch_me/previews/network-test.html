@@ -82,7 +82,7 @@
     .status { display: inline-flex; align-items: center; gap: 5px; font-size: 10px; padding: 4px 8px; border: 1px solid #ccd9cc; background: #eaf0e6; border-radius: 4px; color: #3e5942; white-space: nowrap; }
     .status.simulated { background: #fdf0e8; border-color: #ebc6af; color: #824923; }
     .status .icon { width: 12px; height: 12px; }
-    .result-tools { display: flex; align-items: center; gap: 10px; }
+    .result-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
     .chart-tabs { display: flex; padding: 2px; border-radius: 4px; background: #e6e9e2; }
     .chart-tabs button { padding: 5px 12px; font-size: 11px; border: 0; border-radius: 3px; background: transparent; color: var(--muted); }
     .chart-tabs button[aria-pressed="true"] { color: var(--ink); background: #fff; }
@@ -208,7 +208,7 @@
       <section class="results" aria-labelledby="resultsTitle">
         <header class="results-head">
           <div class="result-title"><h2 id="resultsTitle">Result</h2><span class="status" id="resultStatus" role="status" aria-live="polite">Not run</span></div>
-          <div class="result-tools"><div class="chart-tabs" aria-label="Chart view"><button type="button" data-chart-mode="pills" aria-pressed="true">Pills</button><button type="button" data-chart-mode="line" aria-pressed="false">Line</button><button type="button" data-chart-mode="map" aria-pressed="false">Map</button></div><button class="icon-button" id="downloadResult" type="button" aria-label="Download result JSON" title="Download result JSON" disabled><i data-icon="Download"></i></button></div>
+          <div class="result-tools"><div class="chart-tabs" id="resultDirectionTabs" aria-label="Result direction" hidden><button type="button" data-result-direction="send" aria-pressed="true">Send</button><button type="button" data-result-direction="receive" aria-pressed="false">Receive</button></div><div class="chart-tabs" aria-label="Chart view"><button type="button" data-chart-mode="pills" aria-pressed="true">Pills</button><button type="button" data-chart-mode="line" aria-pressed="false">Line</button><button type="button" data-chart-mode="map" aria-pressed="false">Map</button></div><button class="icon-button" id="downloadResult" type="button" aria-label="Download result JSON" title="Download result JSON" disabled><i data-icon="Download"></i></button></div>
         </header>
         <div class="chart" id="chart" data-chart="pills">
           <div class="progress" id="progress"></div>

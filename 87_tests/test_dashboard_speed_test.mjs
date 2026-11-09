@@ -122,7 +122,7 @@ function previewHarness(embedded) {
   const bootstrap = previewScript.slice(0, previewScript.indexOf("/*"));
   const resolve = previewScript.slice(previewScript.indexOf("function resolveHost("), previewScript.indexOf("function selection("));
   const picker = previewScript.slice(previewScript.indexOf("function bindTargetPicker("), previewScript.indexOf("const targetPicker="));
-  vm.runInContext(bootstrap + '\nconst $=id=>document.getElementById(id); const hostCatalog=[{name:"QLab B",ip:"192.168.0.8"}]; function updateControls(){} function requestPathSoon(){}\n' + resolve + picker + '\nbindTargetPicker();', context);
+  vm.runInContext(bootstrap + '\nconst $=id=>document.getElementById(id); let selectedTarget=null; const hostCatalog=[{name:"QLab B",ip:"192.168.0.8"}]; function updateControls(){} function requestPathSoon(){}\n' + resolve + picker + '\nbindTargetPicker();', context);
   const keydown = (element, key = "Escape") => h.document.fire("keydown", element.fire("keydown", { key }));
   return { ...h, context, messages, keydown };
 }

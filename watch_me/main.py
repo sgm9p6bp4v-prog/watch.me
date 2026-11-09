@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from ipaddress import IPv4Address
+from ipaddress import IPv4Address, ip_address
 import logging
 from pathlib import Path
 from typing import Any
@@ -206,6 +206,12 @@ def _speed_test_service() -> NetworkTestService:
 
 
 def _require_local_speed_test(request: Request) -> None:
+    try:
+        local_peer = request.client is not None and ip_address(request.client.host).is_loopback
+    except ValueError:
+        local_peer = False
+    if not local_peer:
+        raise HTTPException(status_code=403, detail="Speed tests require a loopback connection")
     if request.url.hostname not in {"127.0.0.1", "localhost", "::1"}:
         raise HTTPException(status_code=403, detail="Speed tests are available only on this Mac")
     origin = request.headers.get("origin")
