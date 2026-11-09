@@ -696,52 +696,6 @@ body:not(.presentation-mode) .presentation-shell {
   background: linear-gradient(180deg, rgba(217, 217, 217, 0.96), rgba(217, 217, 217, 0));
 }
 
-.dashboard-live {
-  position: absolute;
-  z-index: 2;
-  top: clamp(84px, 8.4vh, 96px);
-  right: clamp(18px, 1.1vw, 24px);
-  width: min(620px, calc(100vw - 72px));
-  text-align: right;
-  opacity: 0;
-  transform: translate3d(72px, 0, 0);
-}
-
-.dashboard-live > span {
-  display: block;
-  font-size: 16px;
-  font-weight: 900;
-  line-height: 1;
-  text-transform: uppercase;
-}
-
-.dashboard-live h2 {
-  margin: -2px 0 6px;
-  font-size: clamp(25px, 1.7vw, 32px);
-  font-weight: 950;
-  line-height: 0.92;
-  letter-spacing: 0;
-}
-
-.dashboard-live ol {
-  display: grid;
-  gap: 2px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  font-size: clamp(15px, 0.98vw, 19px);
-  font-weight: 300;
-  line-height: 1.22;
-}
-
-.dashboard-live li {
-  white-space: nowrap;
-}
-
-.dashboard-live time {
-  font-weight: 850;
-}
-
 .dashboard-action-row {
   position: absolute;
   z-index: 6;
@@ -800,6 +754,63 @@ body:not(.presentation-mode) .presentation-shell {
 .dashboard-action-button span {
   display: block;
   transition: transform 220ms ease;
+}
+
+body.speed-test-open {
+  overflow: hidden;
+}
+
+.speed-test-modal {
+  position: fixed;
+  inset: 40px;
+  width: calc(100% - 80px);
+  height: calc(100% - 80px);
+  height: calc(100dvh - 80px);
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  border: 1px solid #c9ceca;
+  border-radius: 8px;
+  padding: 0;
+  overflow: hidden;
+  color: #181919;
+  background: #f7f8f5;
+}
+
+.speed-test-modal::backdrop {
+  background: transparent;
+}
+
+.speed-test-frame {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+}
+
+.speed-test-close {
+  position: absolute;
+  z-index: 1;
+  top: 12px;
+  right: 12px;
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border: 1px solid #d9ddd6;
+  border-radius: 4px;
+  padding: 0;
+  color: #181919;
+  background: #fff;
+}
+
+.speed-test-close:hover {
+  background: #eef0eb;
+}
+
+.speed-test-close:focus-visible {
+  outline: 2px solid #60959d;
+  outline-offset: 2px;
 }
 
 .dashboard-action-button.is-running {
@@ -2950,23 +2961,12 @@ tr.clickable-row:hover {
     padding: 112px 24px 24px;
   }
 
-  .dashboard-live,
   .dashboard-action-row,
   .dashboard-seed-summary,
   .dashboard-ops-grid,
   .dashboard-card-row {
     position: relative;
     inset: auto;
-  }
-
-  .dashboard-live {
-    order: 0;
-    width: auto;
-    text-align: left;
-  }
-
-  .dashboard-live li {
-    white-space: normal;
   }
 
   .dashboard-action-row {

@@ -25,6 +25,8 @@
     .nav a:hover { background: #f1f3ee; }
     .nav .selected { color: #fff; background: var(--ink); }
     main { width: 100%; max-width: 1600px; padding: 108px 40px 24px; margin: auto; }
+    body.is-embedded .topbar { display: none; }
+    body.is-embedded main { padding-top: 56px; }
     h2 { margin: 0; font-size: 16px; font-weight: 600; }
     .route { display: grid; grid-template-columns: minmax(0, 1fr) minmax(90px, .45fr) minmax(0, 1fr); gap: 24px; align-items: center; padding-bottom: 23px; border-bottom: 1px solid var(--line); }
     .host { display: flex; align-items: center; gap: 14px; min-width: 0; }
@@ -222,6 +224,17 @@
     <footer><span id="footerMeta">End-to-end measurement &middot; test limit: 50 Mbit/s</span></footer>
   </main>
   <script>
+    const isEmbedded = Boolean(window.parent && window.parent !== window);
+    if (isEmbedded) {
+      document.body.classList.add("is-embedded");
+      document.addEventListener("keydown", event => {
+        if (event.key === "Escape" && !event.defaultPrevented) {
+          event.preventDefault();
+          window.parent.postMessage({type: "watch.me:speed-test-close"}, window.location.origin);
+        }
+      });
+    }
+
     /*
      * Icon geometry from the locally bundled Lucide library, ISC License.
      * Copyright (c) 2026 Lucide Icons and Contributors.
@@ -430,7 +443,7 @@
         } else if (event.key === "Enter" && !menu.hidden && active >= 0) {
           event.preventDefault();
           options[active].click();
-        } else if (event.key === "Escape") {
+        } else if (event.key === "Escape" && !menu.hidden) {
           event.preventDefault();
           close();
         } else if (event.key === "Enter") close();

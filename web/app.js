@@ -116,7 +116,6 @@ const presentationParts = {
   mapControls: document.querySelector(".showcase-map-controls"),
   evidence: document.getElementById("topologyEvidencePanel"),
   patternBreak: document.querySelector(".pattern-break img"),
-  live: document.querySelector(".dashboard-live"),
   actions: document.querySelector(".dashboard-action-row"),
   summary: document.getElementById("presentationSeedSummary"),
   ops: document.getElementById("dashboardOpsGrid"),
@@ -271,7 +270,6 @@ function updatePresentationProgress() {
   setPresentationStyle(parts.particles, "opacity", particleOpacity.toFixed(4));
   updateParticleVisibility(particleOpacity > 0.001 && !document.hidden);
   setPresentationStyle(parts.patternBreak, "transform", `translate3d(0, ${patternOffset.toFixed(1)}px, 0) scale(1.06)`);
-  move(parts.live, dashboardProgress, (1 - dashboardProgress) * 72);
   for (const element of [parts.actions, parts.summary, parts.ops]) {
     move(element, dashboardProgress, (1 - dashboardProgress) * -86);
   }
@@ -438,6 +436,7 @@ function handlePresentationWheel(event) {
   if (!event.deltaY || !event.cancelable) return;
   const target = event.target instanceof Element ? event.target : null;
   const overlayOpen = appState.historyOverlayOpen
+    || document.getElementById("speedTestModal")?.open
     || document.getElementById("liveSetupModal")?.hidden === false
     || document.getElementById("clearAllModal")?.hidden === false;
   if (overlayOpen || getInternalScrollTarget(target, event.deltaY)) {
@@ -1099,8 +1098,7 @@ function renderDashboardEventDetail() {
 
 function renderPresentationDashboard() {
   const cardsTarget = document.getElementById("presentationDashboardCards");
-  const eventsTarget = document.getElementById("presentationEventList");
-  if (!cardsTarget || !eventsTarget) return;
+  if (!cardsTarget) return;
   const activeCard = cardsTarget.querySelector(".dashboard-card.is-interacting");
   const activeTone = activeCard?.dataset.tone;
   const activeReveal = Number(activeCard?.dataset.reveal || 0);
@@ -1178,12 +1176,6 @@ function renderPresentationDashboard() {
   bindAlertActionButtons(cardsTarget);
   bindDashboardCardReveal(cardsTarget);
 
-  const events = appState.snapshot.events.length
-    ? appState.snapshot.events.slice(0, 20)
-    : [{ time: "--:--:--", text: "Waiting for worker events" }];
-  eventsTarget.innerHTML = events
-    .map((event) => `<li><time>${escapeHtml(event.time)}</time> - ${escapeHtml(event.text)}</li>`)
-    .join("");
   updateSeedSummary();
 }
 
@@ -3957,6 +3949,53 @@ async function clearLiveInventory(resultId = "seedResult") {
   renderAll();
 }
 
+let speedTestReturnFocus = null;
+
+function setSpeedTestOpen(open) {
+  const modal = document.getElementById("speedTestModal");
+  const frame = document.getElementById("speedTestFrame");
+  if (!modal || !frame || modal.open === open) return;
+  if (open) {
+    cancelPresentationScroll();
+    speedTestReturnFocus = document.activeElement;
+    frame.src = frame.dataset.src;
+    modal.showModal();
+    document.body.classList.add("speed-test-open");
+  } else {
+    modal.close();
+  }
+}
+
+function bindSpeedTestDialog() {
+  const modal = document.getElementById("speedTestModal");
+  const frame = document.getElementById("speedTestFrame");
+  if (!modal || !frame) return;
+  document.getElementById("presentationSpeedTestButton")?.addEventListener("click", () => setSpeedTestOpen(true));
+  document.getElementById("speedTestClose")?.addEventListener("click", () => setSpeedTestOpen(false));
+  modal.addEventListener("cancel", (event) => {
+    event.preventDefault();
+    setSpeedTestOpen(false);
+  });
+  modal.addEventListener("close", () => {
+    if (modal.open) return;
+    document.body.classList.remove("speed-test-open");
+    frame.removeAttribute("src");
+    if (speedTestReturnFocus?.isConnected) speedTestReturnFocus.focus({ preventScroll: true });
+    speedTestReturnFocus = null;
+  });
+  modal.addEventListener("click", (event) => {
+    if (event.target !== modal) return;
+    const bounds = modal.getBoundingClientRect();
+    if (event.clientX < bounds.left || event.clientX > bounds.right
+        || event.clientY < bounds.top || event.clientY > bounds.bottom) setSpeedTestOpen(false);
+  });
+  window.addEventListener("message", (event) => {
+    if (event.origin !== window.location.origin || event.source !== frame.contentWindow
+        || event.data?.type !== "watch.me:speed-test-close") return;
+    setSpeedTestOpen(false);
+  });
+}
+
 function setClearAllConfirmationOpen(open, resultId = "seedResult") {
   const modal = document.getElementById("clearAllModal");
   if (!modal) return;
@@ -4125,6 +4164,7 @@ function renderAll() {
 }
 
 function bindEvents() {
+  bindSpeedTestDialog();
   document.querySelectorAll(".nav-item").forEach((item) => {
     item.addEventListener("click", () => switchView(item.dataset.view));
   });
