@@ -22,7 +22,7 @@ orchestration:
 infrastructure_note: Referenced infra--ci-cd sprint blueprint and model-alias files are unavailable on this host; scoped local state records the work and verification.
 next_actions:
   - Receive the marked-up screenshot and remove the exact UI elements requested.
-  - Run remote acceptance only after the intended LAN and QLab B iperf3 server are ready and the user explicitly starts the test.
+  - Broader remote performance/mode tests still require explicit approval; basic remote TCP execution is verified below.
   - Resolve missing endpoint IP/source identity before expecting an inferred route highlight; do not guess attachments.
 checks:
   python: 658 passed, including six real one-second 1-Mbit/s loopback-only runs
@@ -36,4 +36,17 @@ checks:
   report: 90_reports/watch-me-real-network-tests-2026-11-09.md
 pending_input:
   - The screenshot with red crosses has not been attached; exact UI removal scope is unknown.
-  - Remote LAN throughput validation has not been authorized or executed automatically.
+remote_tcp_verification_2026_11_10:
+  authorization: user explicitly approved one-second 1-Mbit/s diagnostics and a post-restart verification
+  result_id: dd893a54-ee8b-4f26-9cf8-3cf8e19583fe
+  status: succeeded_and_verified_in_sqlite
+  origin: 192.168.0.242 via en5
+  target: 192.168.0.8 port 5201, QLab B Daten
+  actual_received_bps: 1042136.6377155556
+  actual_received_bytes: 131072
+  actual_seconds: 1.006179
+  tcp_retransmits: 0
+  startup: user launched the existing script from normal macOS Terminal; API PID at verification 5405
+  finding: identical direct command succeeded but detached API child failed with No route to host; Terminal startup resolved the app failure
+  constraints: do not restart the working backend detached from a coding tool; no firewall/privacy settings changed
+  limitation: this low-rate functional check is not a maximum-throughput, bidirectional, UDP or full physical-path validation
