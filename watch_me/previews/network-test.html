@@ -37,7 +37,8 @@
     .host-fields > label { margin-bottom: 5px; }
     .host-meta { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; margin-top: 5px; min-height: 16px; }
     .host-picker { position: relative; }
-    .host-picker input { width: 100%; height: 42px; padding: 0 42px 0 12px; border: 1px solid #cbd1c7; border-radius: 5px; background: #fff; color: var(--ink); font-size: 15px; font-weight: 500; min-width: 0; }
+    .host-picker input, .host-fields select { width: 100%; height: 42px; padding: 0 42px 0 12px; border: 1px solid #cbd1c7; border-radius: 5px; background: #fff; color: var(--ink); font-size: 15px; font-weight: 500; min-width: 0; }
+    .host-fields select, .host-picker input[readonly] { padding-right: 12px; }
     .host-picker input:disabled { background: #edf0e9; color: var(--muted); }
     .picker-toggle { position: absolute; right: 1px; top: 1px; width: 39px; height: 40px; border: 0; border-radius: 4px; display: grid; place-items: center; background: #fff; color: var(--muted); }
     .picker-toggle:hover { background: #f0f2ed; }
@@ -57,6 +58,7 @@
     .field { display: block; margin-bottom: 15px; }
     .field > span, .field-title { display: block; color: var(--muted); font-size: 12px; margin-bottom: 6px; }
     select, input[type="number"] { display: block; width: 100%; height: 38px; border: 1px solid #ccd2c9; border-radius: 5px; padding: 0 10px; color: var(--ink); background: #fff; min-width: 0; }
+    input[type="number"][readonly] { background: #edf0e9; color: var(--muted); }
     .field-split { display: grid; grid-template-columns: minmax(0, 1fr) 78px; gap: 10px; }
     .segments { display: flex; width: 100%; border: 1px solid #ccd2c9; background: #fff; border-radius: 5px; padding: 3px; gap: 3px; }
     .segments label { flex: 1; min-width: 0; position: relative; cursor: pointer; }
@@ -153,7 +155,7 @@
     [hidden] { display: none !important; }
     @media (max-width: 1050px) { main { padding-left: 24px; padding-right: 24px; } .route { gap: 16px; grid-template-columns: minmax(0, 1fr) 110px minmax(0, 1fr); } .host { gap: 10px; } .host-symbol { width: 34px; height: 34px; } .host-picker input { font-size: 13px; } .workbench { grid-template-columns: 230px minmax(0, 1fr); gap: 24px; } .config { padding-right: 20px; } .chart { padding: 18px 18px 14px; } .metric strong { font-size: 23px; } .metric small { display: block; margin: 3px 0 0; } }
     @media (max-width: 700px) { main { padding: 100px 18px 20px; } .nav a, .nav span { padding: 12px 8px; font-size: 13px; } .route { grid-template-columns: minmax(0, 1fr) 22px minmax(0, 1fr); gap: 8px; padding-bottom: 18px; } .host-symbol { display: none; } .host-meta { font-size: 9px; } .host-picker input { padding-left: 9px; font-size: 12px; } .picker-toggle { width: 30px; } .route-wire::before, .route-wire::after, .route-wire .wire-text { display: none; } .route-wire .icon { margin: 0; } .workbench { grid-template-columns: minmax(0, 1fr); gap: 24px; padding-top: 20px; } .config { border: 0; padding: 0; } .config fieldset { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 12px; } .config .full { grid-column: 1 / -1; } .config h2 { margin-bottom: 14px; } .run { margin-top: 4px; } .chart { padding: 18px 14px 13px; } .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px 12px; } .metric small { display: inline; margin-left: 4px; } table { min-width: 660px; } .history { margin-top: 24px; } }
-    @media (max-width: 380px) { main { padding-left: 12px; padding-right: 12px; } .results-head { gap: 8px; } .result-title { gap: 7px; } .status { font-size: 9px; padding: 4px 6px; } .result-tools { gap: 6px; } .chart-tabs button { padding: 5px 9px; } .chart-kicker { font-size: 9px; } .chart-current { font-size: 25px; } .legend { font-size: 10px; gap: 5px; } .test-meta { gap: 12px; } }
+    @media (max-width: 380px) { main { padding-left: 12px; padding-right: 12px; } .host-fields select { padding-left: 9px; font-size: 12px; } .results-head { gap: 8px; } .result-title { gap: 7px; } .status { font-size: 9px; padding: 4px 6px; } .result-tools { gap: 6px; } .chart-tabs button { padding: 5px 9px; } .chart-kicker { font-size: 9px; } .chart-current { font-size: 25px; } .legend { font-size: 10px; gap: 5px; } .test-meta { gap: 12px; } }
     @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto; } }
   </style>
 </head>
@@ -171,9 +173,7 @@
         <span class="host-symbol"><i data-icon="Monitor"></i></span>
         <div class="host-fields">
           <label class="eyebrow" for="source">Source</label>
-          <div class="host-picker" id="sourcePicker">
-            <input id="source" name="source" value="Mac watch.me" type="text" aria-label="Source: Mac watch.me" readonly>
-          </div>
+          <select id="source" name="source" aria-describedby="routeSourceMeta" disabled><option value="local">Mac watch.me</option></select>
           <div class="host-meta mono" id="routeSourceMeta">Checking local interface</div>
         </div>
       </div>
@@ -197,11 +197,12 @@
         <fieldset id="testSettings">
           <div class="field full"><span class="field-title" id="protocolLabel">Protocol</span><div class="segments" role="group" aria-labelledby="protocolLabel"><label><input type="radio" name="protocol" value="TCP" checked><span>TCP</span></label><label><input type="radio" name="protocol" value="UDP"><span>UDP</span></label></div></div>
           <div class="field full"><span class="field-title" id="directionLabel">Direction</span><div class="segments direction-segments" role="group" aria-labelledby="directionLabel"><label><input type="radio" name="direction" value="send" checked><span><i data-icon="ArrowRight"></i>Send</span></label><label><input type="radio" name="direction" value="receive"><span><i data-icon="ArrowLeft"></i>Receive</span></label><label><input type="radio" name="direction" value="both"><span><i data-icon="ArrowLeftRight"></i>Both</span></label></div></div>
-          <div class="field-split full"><label class="field"><span>Duration</span><select id="duration" name="duration"><option value="10">10 seconds</option><option value="20">20 seconds</option><option value="30">30 seconds</option></select></label><label class="field"><span>Port</span><input id="port" name="port" type="number" value="5201" min="1" max="65535" required></label></div>
-          <div class="field full"><div class="rate-head"><label class="field-title" for="rate" style="margin:0">Bandwidth limit / direction</label><output id="rateValue" for="rate">50 Mbit/s</output></div><input id="rate" name="rate" type="range" min="5" max="200" step="5" value="50"><div class="range-ends"><span>5 Mbit/s</span><span>200 Mbit/s</span></div></div>
+          <div class="field-split full"><label class="field"><span>Duration (seconds)</span><input id="duration" name="duration" type="number" value="10" min="1" max="30" required></label><label class="field"><span>Port</span><input id="port" name="port" type="number" value="5201" min="1" max="65535" required></label></div>
+          <div class="field full"><div class="rate-head"><label class="field-title" for="rate" style="margin:0">Bandwidth limit / direction</label><output id="rateValue" for="rate">50 Mbit/s</output></div><input id="rate" name="rate" type="range" min="1" max="200" step="1" value="50"><div class="range-ends"><span>1 Mbit/s</span><span id="rateMax">200 Mbit/s</span></div></div>
         </fieldset>
-        <button class="run" id="runButton" type="submit" disabled><i data-icon="Play"></i><span>Start test</span></button>
+        <button class="run" id="runButton" type="submit" aria-describedby="originStatus" disabled><i data-icon="Play"></i><span>Start test</span></button>
         <div class="settings-footer"><span>1 stream / direction</span><span class="connection-version" id="iperfVersion">Checking iperf3</span></div>
+        <p class="test-status-note" id="originStatus" role="status" hidden></p>
         <p class="test-error" id="testError" role="alert" hidden></p>
         <p class="test-status-note" id="testStatusNote" role="status" aria-live="polite"></p>
       </form>
@@ -239,15 +240,15 @@
           <div class="metric"><span id="lossLabel">TCP retransmissions</span><strong id="retransmits">n/a</strong></div>
           <div class="metric"><span>Actual duration</span><strong id="elapsedTime">n/a</strong><small>s</small></div>
         </div>
-        <dl class="test-meta"><div><dt>Destination interface</dt><dd id="targetInterface">Unknown</dd></div><div><dt>Topology path</dt><dd id="targetAttachment">Unknown</dd></div><div><dt>Result parameters</dt><dd id="resultParameters">No test selected</dd></div><div><dt>Result hosts</dt><dd id="resultHosts">No test selected</dd></div></dl>
+        <dl class="test-meta"><div><dt>Selected destination interface</dt><dd id="targetInterface">Unknown</dd></div><div><dt>Selected topology path</dt><dd id="targetAttachment">Unknown</dd></div><div><dt>Result parameters</dt><dd id="resultParameters">No test selected</dd></div><div><dt>Result hosts</dt><dd id="resultHosts">No test selected</dd></div></dl>
       </section>
     </div>
     <section class="history" aria-labelledby="historyTitle">
       <header class="history-head"><h2 id="historyTitle">Recent tests</h2><span class="history-count" id="historyCount">0 tests</span></header>
-      <div class="table-wrap"><table><thead><tr><th>Destination</th><th>Date</th><th>Protocol</th><th>Received</th><th>Duration</th><th>Status</th></tr></thead><tbody id="historyRows"></tbody></table></div>
+      <div class="table-wrap"><table><thead><tr><th>Test hosts</th><th>Date</th><th>Protocol</th><th>Received</th><th>Duration</th><th>Status</th></tr></thead><tbody id="historyRows"></tbody></table></div>
     </section>
     <footer><span id="footerMeta">Ready to collect real measurements</span></footer>
   </main>
-  <script type="module" src="/assets/network-test.js?v=real-speed-test-1"></script>
+  <script type="module" src="/assets/network-test.js?v=origin-selection-1"></script>
 </body>
 </html>

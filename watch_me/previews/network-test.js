@@ -78,10 +78,15 @@ const displayNumber = (value, digits=2) => finite(value) ? number(value,digits) 
 let currentRun=null, activeTestId=null, pollTimer=null, retryTimer=null, pending=false, capabilities=null, pageClosed=false;
 let hostCatalog=[], history=[], contextGeneration=0, contextTimer=null, resultGeneration=0;
 let selectedTarget=null, operationGeneration=0, displayDirection="send";
+let originId="local", pathSource=null;
 let pathData=null, pathView=null, pathDrag=null;
 let cols=32, cells=[];
 const rows=8;
 const directions={send:"send",receive:"receive",both:"bidirectional"};
+const origins=new Map([["local",{id:"local",name:"Mac watch.me",available:false}]]);
+const drafts=new Map();
+const rateLimit=direction=>direction==="both"?100:200;
+const routeArrow=direction=>direction==="receive"?"←":direction==="both"?"↔":"→";
 
 function showError(message="") {
   $("testError").textContent=message;
@@ -108,49 +113,106 @@ function resolveHost(value) {
   return hostCatalog.find(host=>host.ip===ip)||{name:ip,ip};
 }
 function selection() {
-  const host=resolveHost($("target").value);
-  return {host,port:Number($("port").value),duration:Number($("duration").value),
+  const origin=origins.get(originId), remote=originId==="qlab-b";
+  const host=remote ? origin.target : resolveHost($("target").value);
+  return {origin,host,port:remote ? origin.target?.port : Number($("port").value),duration:Number($("duration").value),
     protocol:document.querySelector('input[name="protocol"]:checked').value,
     direction:document.querySelector('input[name="direction"]:checked').value,rate_mbps:Number($("rate").value)};
 }
+function originUnavailable({origin,host,port}) {
+  if(!capabilities)return "The speed test service is unavailable";
+  if(origin.id==="qlab-b") {
+    if(!origin.available)return origin.error||"QLab B SSH access is not configured";
+    if(!host?.ip||port!==5201)return "The fixed QNAP destination is not configured";
+  } else if(!origin.available)return capabilities.error||"iperf3 is unavailable on this Mac";
+  return "";
+}
 function updateControls() {
-  const busy=Boolean(activeTestId)||pending;
+  const picked=selection(), remote=originId==="qlab-b", busy=Boolean(activeTestId)||pending;
+  const unavailable=capabilities ? originUnavailable(picked) : "";
+  $("source").disabled=busy||!capabilities;
   $("testSettings").disabled=busy;
-  $("target").disabled=busy;
-  $("targetToggle").disabled=busy;
+  $("target").readOnly=remote;
+  $("target").disabled=busy||remote;
+  $("targetToggle").disabled=busy||remote;
+  $("targetToggle").hidden=remote;
+  $("port").readOnly=remote;
   document.querySelectorAll("#historyRows .history-open").forEach(button=>{button.disabled=busy;});
-  $("runButton").disabled=pending||(!activeTestId&&!capabilities?.available);
+  $("runButton").disabled=pending||(!activeTestId&&(!capabilities||Boolean(unavailable)));
   $("runButton").classList.toggle("running",Boolean(activeTestId));
   $("runButton").replaceChildren(icon(activeTestId?"Square":"Play"),Object.assign(document.createElement("span"),{textContent:activeTestId?"Stop test":"Start test"}));
-  const picked=selection();
+  $("iperfVersion").textContent=remote ? (unavailable?"Remote unavailable":"SSH configured · Unverified") :
+    capabilities?.binary_version||capabilities?.version||(capabilities?"iperf3 unavailable":"Checking iperf3");
+  $("originStatus").textContent=unavailable;
+  $("originStatus").hidden=!unavailable;
+  $("routeSourceMeta").textContent=remote ? picked.origin.ip||"Source address unavailable" :
+    pathSource?.ip ? pathSource.ip+(pathSource.interface?" · "+pathSource.interface:"") :
+      capabilities?"Local interface unavailable":"Checking local interface";
   $("routeTargetMeta").textContent=picked.host ? picked.host.ip+":"+picked.port : "Unknown IPv4 address";
   $("routeProtocol").textContent=picked.protocol+" · "+(picked.direction==="both"?"2 streams":"1 stream");
   const arrow=icon(picked.direction==="receive"?"ArrowLeft":picked.direction==="both"?"ArrowLeftRight":"ArrowRight");
   arrow.id="routeArrow"; $("routeArrow").replaceWith(arrow);
   $("rateValue").textContent=picked.rate_mbps+" Mbit/s";
 }
-function setSource(source) {
-  $("source").value=source?.name||"Mac watch.me";
-  $("routeSourceMeta").textContent=source?.ip ? source.ip+(source.interface?" · "+source.interface:"") : "Local interface unavailable";
+function syncRateLimit() {
+  const max=rateLimit(selection().direction);
+  $("rate").max=max;
+  if(Number($("rate").value)>max)$("rate").value=max;
+  $("rateMax").textContent=max+" Mbit/s";
+}
+function applyDraft(draft) {
+  $("target").value=draft.target;
+  selectedTarget=draft.selectedTarget||null;
+  $("port").value=draft.port;
+  $("duration").value=draft.duration;
+  $("target").setCustomValidity("");
+  $("port").setCustomValidity("");
+  $("duration").setCustomValidity("");
+  document.querySelectorAll('input[name="protocol"], input[name="direction"]').forEach(input=>{
+    if(input.value===draft[input.name])input.checked=true;
+  });
+  syncRateLimit();
+  $("rate").value=draft.rate_mbps;
+}
+function switchOrigin(id) {
+  if(id===originId||!origins.has(id))return;
+  drafts.set(originId,{...selection(),target:$("target").value,selectedTarget,port:$("port").value,duration:$("duration").value});
+  originId=id;
+  $("source").value=id;
+  const target=origins.get(id).target;
+  applyDraft(drafts.get(id)||{target:target?.name||target?.ip||"",port:target?.port||"",duration:1,rate_mbps:1,protocol:"TCP",direction:"send"});
+  targetPicker.close();
+}
+function restoreActiveRun(run) {
+  const request=run.request;
+  if(!request?.target)return;
+  switchOrigin(request.origin||"local");
+  const remote=originId==="qlab-b";
+  const host=remote ? origins.get(originId).target : resolveHost(request.target);
+  applyDraft({...request,target:host?.name||request.target,selectedTarget:remote?null:host,port:remote?host?.port||"":request.port});
 }
 function requestPathSoon() {
   clearTimeout(contextTimer);
   contextGeneration++;
-  pathData=null; pathView=null; renderPath();
+  pathSource=null; pathData=null; pathView=null; pathDrag=null; renderPath();updateControls();
   contextTimer=setTimeout(()=>refreshPath(),300);
 }
 async function refreshPath() {
+  clearTimeout(contextTimer);
   const picked=selection(), generation=++contextGeneration;
-  if(!picked.host) { $("pathEvidence").textContent="Destination IPv4 address is unknown"; return; }
+  if(!picked.host?.ip) { $("pathEvidence").textContent="Destination IPv4 address is unknown"; return; }
   $("pathEvidence").textContent="Reading current topology";
   try {
-    const data=await api("/api/network-tests/path?target="+encodeURIComponent(picked.host.ip));
+    const remote=picked.origin.id==="qlab-b";
+    const query="target="+encodeURIComponent(picked.host.ip)+(remote?"&origin=qlab-b":"");
+    const data=await api("/api/network-tests/path?"+query);
     if(generation!==contextGeneration) return;
-    pathData=data; pathView=null; setSource(data.source); renderPath();
+    if(remote&&(!picked.origin.ip||data.source?.ip!==picked.origin.ip))throw new Error("Topology for QLab B is unavailable");
+    pathData=data; pathView=null; pathSource=data.source; renderPath();updateControls();
   } catch(error) {
     if(generation!==contextGeneration) return;
-    pathData=null; setSource(null); $("pathEvidence").textContent=error.message;
-    $("pathMap").replaceChildren();
+    pathData=null; pathView=null; pathSource=null; renderPath();updateControls();
+    $("pathEvidence").textContent=error.message;
   }
 }
 function bindTargetPicker() {
@@ -258,6 +320,17 @@ function resizeChart() {
   $("lineChart").style.height=(((width-(cols-1)*3)/cols/1.58)*rows+(rows-1)*3)+"px";
   drawChart();
 }
+function runHosts(run) {
+  const request=run.request||{}, recorded=run.source||{};
+  const origin=origins.get(request.origin||"local");
+  const sourceName=recorded.name&&recorded.name!=="local" ? recorded.name : origin?.name;
+  const source=sourceName&&recorded.ip&&sourceName!==recorded.ip ?
+    sourceName+" ("+recorded.ip+")" : sourceName||recorded.ip||"Unknown source";
+  const targetName=request.target&&origin?.target?.ip===request.target ? origin.target.name : null;
+  const address=request.target ? request.target+(request.port?":"+request.port:"") : "Unknown destination";
+  const target=targetName ? targetName+" ("+address+")" : address;
+  return source+" "+routeArrow(request.direction)+" "+target;
+}
 function renderResult() {
   const data=chartData(currentRun), summary=data.summary, request=currentRun?.request;
   const status=currentRun?.status||"empty";
@@ -279,7 +352,7 @@ function renderResult() {
   $("sampleInfo").textContent=data.samples.length+" measured intervals";
   $("chartSource").textContent=currentRun ? "iperf3 · "+new Date(currentRun.started_at||currentRun.created_at).toLocaleString("en-GB") : "No test selected";
   $("resultParameters").textContent=request ? request.protocol+" · "+directions[request.direction]+" · "+request.rate_mbps+" Mbit/s · "+request.duration+" s" : "No test selected";
-  $("resultHosts").textContent=currentRun ? (currentRun.source?.ip||"unknown")+" → "+request.target : "No test selected";
+  $("resultHosts").textContent=currentRun ? runHosts(currentRun) : "No test selected";
   $("downloadResult").disabled=!currentRun||activeStatuses.has(status);
   const elapsed=data.samples.length?Math.max(...data.samples.map(sample=>finite(sample.end)?sample.end:0)):0;
   $("progress").style.transform="scaleX("+(status==="succeeded"?1:Math.min(1,request?elapsed/request.duration:0))+")";
@@ -292,7 +365,7 @@ function renderHistory() {
   const nodes=history.map(run=>{
     const row=document.createElement("tr"), request=run.request||{}, summary=run.summary||{};
     const first=document.createElement("td"), button=document.createElement("button");
-    button.type="button";button.className="history-open";button.append(icon("ArrowRight"),document.createTextNode(request.target||"Unknown"));
+    button.type="button";button.className="history-open";button.textContent=runHosts(run);
     button.disabled=Boolean(activeTestId)||pending;
     button.addEventListener("click",()=>selectRun(run.id));
     first.append(button);row.append(first);
@@ -320,9 +393,9 @@ async function selectRun(id) {
   const generation=++resultGeneration;
   try {
     const run=await api("/api/network-tests/"+encodeURIComponent(id));
-    if(generation!==resultGeneration||activeTestId)return;
-    currentRun=run;showError();renderResult();
-  }catch(error){showError(error.message);}
+    if(generation!==resultGeneration||activeTestId||pending)return;
+    currentRun=run;displayDirection="send";showError();renderResult();
+  }catch(error){if(generation===resultGeneration&&!activeTestId&&!pending)showError(error.message);}
 }
 function schedulePoll() {
   clearTimeout(pollTimer);
@@ -360,21 +433,27 @@ async function submitTest(event) {
     finally{if(operation===operationGeneration){pending=false;updateControls();schedulePoll();}}
     return;
   }
-  if(!capabilities?.available){showError("The speed test service is unavailable");return;}
   const picked=selection();
+  const unavailable=originUnavailable(picked);
+  if(unavailable){showError(unavailable);return;}
   if(!picked.host){$("target").setCustomValidity("Select a host or enter a valid IPv4 address.");$("target").reportValidity();return;}
   if(!Number.isInteger(picked.port)||picked.port<1||picked.port>65535){$("port").setCustomValidity("Enter a port between 1 and 65535.");$("port").reportValidity();return;}
+  if(!Number.isInteger(picked.duration)||picked.duration<1||picked.duration>30){$("duration").setCustomValidity("Enter a duration between 1 and 30 seconds.");$("duration").reportValidity();return;}
+  if(!Number.isInteger(picked.rate_mbps)||picked.rate_mbps<1||picked.rate_mbps>rateLimit(picked.direction)){
+    showError("Bandwidth limit is out of range for this direction");return;
+  }
   pending=true;resultGeneration++;displayDirection="send";currentRun=null;showError();targetPicker.close();updateControls();renderResult();
   try {
+    const request={target:picked.host.ip,port:picked.port,protocol:picked.protocol,direction:picked.direction,duration:picked.duration,rate_mbps:picked.rate_mbps};
+    if(picked.origin.id==="qlab-b")request.origin=picked.origin.id;
     const run=await api("/api/network-tests",{method:"POST",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({target:picked.host.ip,port:picked.port,protocol:picked.protocol,direction:picked.direction,duration:picked.duration,rate_mbps:picked.rate_mbps})});
+      body:JSON.stringify(request)});
     if(operation!==operationGeneration){
       if(activeStatuses.has(run.status))fetch("/api/network-tests/"+encodeURIComponent(run.id)+"/cancel",{method:"POST",keepalive:true}).catch(()=>{});
       return;
     }
     currentRun=run;activeTestId=activeStatuses.has(run.status)?run.id:null;
-    if(run.source)setSource(run.source);
-    await refreshHistorySafely();refreshPath();
+    await refreshHistorySafely();
   }catch(error){if(operation===operationGeneration)showError(error.message);}
   finally{if(operation===operationGeneration){pending=false;updateControls();renderResult();schedulePoll();}}
 }
@@ -447,13 +526,16 @@ $("pathZoomIn").addEventListener("click",()=>zoomPath(1/1.3));
 $("pathZoomOut").addEventListener("click",()=>zoomPath(1.3));
 $("pathFit").addEventListener("click",()=>fitPath(true));
 $("testForm").addEventListener("submit",submitTest);
+$("source").addEventListener("change",()=>{
+  if(activeTestId||pending||!capabilities) {$("source").value=originId;return;}
+  switchOrigin($("source").value);
+  showError();requestPathSoon();if(!currentRun)drawChart();
+});
 $("port").addEventListener("input",()=>{$("port").setCustomValidity("");updateControls();});
 $("rate").addEventListener("input",()=>{updateControls();if(!currentRun)drawChart();});
-$("duration").addEventListener("change",()=>{if(!currentRun)drawChart();});
+$("duration").addEventListener("input",()=>{$("duration").setCustomValidity("");if(!currentRun)drawChart();});
 document.querySelectorAll('input[name="protocol"], input[name="direction"]').forEach(input=>input.addEventListener("change",()=>{
-  const both=selection().direction==="both";$("rate").max=both?100:200;
-  if(Number($("rate").value)>Number($("rate").max))$("rate").value=$("rate").max;
-  updateControls();
+  syncRateLimit();updateControls();
 }));
 document.querySelectorAll("[data-chart-mode]").forEach(button=>button.addEventListener("click",()=>{
   $("chart").dataset.chart=button.dataset.chartMode;
@@ -483,20 +565,36 @@ window.addEventListener("pagehide",()=>{
 new ResizeObserver(resizeChart).observe($("plotArea"));
 async function initialize() {
   clearTimeout(retryTimer);
+  pending=true;updateControls();
   try {
     const config=await api("/api/network-tests/config");
     capabilities=config;hostCatalog=config.targets||[];history=config.runs||[];
-    $("iperfVersion").textContent=config.binary_version||config.version||"iperf3 unavailable";
-    if(!config.available)showError(config.error||"iperf3 is unavailable on this Mac");
+    origins.get("local").available=config.available;
+    for(const origin of config.origins||[]) {
+      if(origin.id==="local"||origin.id==="qlab-b")origins.set(origin.id,origin);
+    }
+    $("source").replaceChildren(...Array.from(origins.values(),origin=>
+      Object.assign(document.createElement("option"),{value:origin.id,textContent:origin.name})));
+    $("source").value=originId;
     const active=history.find(run=>activeStatuses.has(run.status));
     renderHistory();
-    if(active) {activeTestId=active.id;currentRun=await api("/api/network-tests/"+encodeURIComponent(active.id));}
-    else if(history.length)currentRun=await api("/api/network-tests/"+encodeURIComponent(history[0].id));
-    if(currentRun?.request?.target){selectedTarget=resolveHost(currentRun.request.target);$("target").value=selectedTarget?.name||currentRun.request.target;}
-    renderHistory();updateControls();renderResult();await refreshPath();schedulePoll();
+    if(active) {
+      activeTestId=active.id;
+      currentRun=active;
+      restoreActiveRun(active);
+    }
+    if(history.length) {
+      currentRun=await api("/api/network-tests/"+encodeURIComponent((active||history[0]).id));
+      if(activeStatuses.has(currentRun.status)) {
+        activeTestId=currentRun.id;restoreActiveRun(currentRun);
+      } else activeTestId=null;
+    }
   }catch(error){
-    showError(error.message);$("iperfVersion").textContent="Service unavailable";updateControls();schedulePoll();
+    showError(error.message);
     if(!capabilities&&!pageClosed)retryTimer=setTimeout(initialize,5000);
+  }finally{
+    pending=false;updateControls();renderResult();schedulePoll();
+    if(capabilities&&!pageClosed)refreshPath();
   }
 }
 updateControls();resizeChart();renderResult();initialize();

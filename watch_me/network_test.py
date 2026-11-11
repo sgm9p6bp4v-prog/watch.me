@@ -1,4 +1,4 @@
-"""Bounded, local-origin iperf3 runs; no inventory or application-state writes."""
+"""Bounded iperf3 runs; no inventory or application-state writes."""
 from __future__ import annotations
 
 import asyncio
@@ -9,8 +9,11 @@ from ipaddress import IPv4Address, IPv4Network
 import json
 import logging
 import math
+import os
 from pathlib import Path
+import re
 import shutil
+import stat
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -36,6 +39,8 @@ STDERR_CAP = 64 * 1024
 WATCHDOG_GRACE = 12
 TERMINATE_GRACE = 1.0
 PRIVATE_NETWORKS = tuple(IPv4Network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+QLAB_B_SOURCE = dict(name="QLab B", ip="192.168.0.8", interface=None, mac=None)
+QLAB_B_TARGET = dict(name="QNAP TS-431X2", ip="192.168.0.241", port=5201)
 SUMMARY_KEYS = (
     "sent_bps", "received_bps", "sent_bytes", "received_bytes", "seconds",
     "retransmits", "jitter_ms", "lost_packets", "lost_percent",
@@ -67,6 +72,7 @@ class TestRequest(BaseModel):
     __test__ = False
     model_config = ConfigDict(extra="forbid", strict=True)
     target: str
+    origin: Literal["local", "qlab-b"] = "local"
     port: int = Field(default=5201, ge=1, le=65535)
     protocol: Literal["TCP", "UDP"] = "TCP"
     direction: Literal["send", "receive", "both"] = "send"
@@ -80,6 +86,8 @@ class TestRequest(BaseModel):
 
     @model_validator(mode="after")
     def aggregate_limit(self) -> TestRequest:
+        if self.origin == "qlab-b" and (self.target, self.port) != (QLAB_B_TARGET["ip"], QLAB_B_TARGET["port"]):
+            raise ValueError("invalid_target: QLab B tests are limited to the configured QNAP on port 5201")
         if self.direction == "both" and self.rate_mbps > 100:
             raise ValueError("rate_limit: bidirectional rate must be <=100 Mbps per direction")
         return self
@@ -174,6 +182,13 @@ async def _terminate(process) -> None:
     # Drain after cancelling parsers so full pipe buffers cannot block reaping.
     drains = [asyncio.create_task(discard(reader)) for reader in (process.stdout, process.stderr) if reader is not None]
     try:
+        # Keep the SSH session alive long enough to deliver EOF to its runner.
+        if process.returncode is None and getattr(process, "stdin", None) is not None:
+            process.stdin.close()
+            try:
+                await asyncio.wait_for(process.wait(), TERMINATE_GRACE)
+            except TimeoutError:
+                pass
         if process.returncode is None:
             try:
                 process.terminate()
@@ -194,10 +209,10 @@ async def _terminate(process) -> None:
         await asyncio.gather(*drains, return_exceptions=True)
 
 
-async def _spawn(*args):
+async def _spawn(*args, keep_stdin=False):
     # A cancelled request must still claim and reap a child created during spawn.
     task = asyncio.create_task(asyncio.create_subprocess_exec(
-        *args, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+        *args, stdin=asyncio.subprocess.PIPE if keep_stdin else asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE, limit=LINE_CAP,
     ))
     try:
@@ -223,12 +238,13 @@ async def _read_limited(reader, cap: int) -> bytes:
 
 
 class NetworkTestService:
-    def __init__(self, engine: Engine, *, binary_path=None, allow_loopback: bool = False):
+    def __init__(self, engine: Engine, *, binary_path=None, allow_loopback: bool = False, qlab_ssh_dir: Path | None = None):
         self.engine = engine
         self.binary_path = str(binary_path) if binary_path is not None else (
             shutil.which("iperf3") or ("/opt/homebrew/bin/iperf3" if Path("/opt/homebrew/bin/iperf3").is_file() else None)
         )
         self.allow_loopback = allow_loopback
+        self.qlab_ssh_dir = qlab_ssh_dir
         self._lock = asyncio.Lock()
         self._probe_lock = asyncio.Lock()
         self._started = False
@@ -239,6 +255,51 @@ class NetworkTestService:
         self._cancel_event = asyncio.Event()
         self._process = None
         self._record: dict | None = None
+
+    def _qlab_ssh_args(self) -> list[str]:
+        directory = self.qlab_ssh_dir
+        try:
+            if directory is None or not os.environ.get("SSH_AUTH_SOCK"):
+                raise ValueError("missing SSH configuration or agent")
+            info = directory.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+                raise ValueError("unsafe SSH configuration directory")
+            user, identity, known_hosts = (directory / name for name in ("user", "identity.pub", "known_hosts"))
+            for path in (user, identity, known_hosts):
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022 or not 0 < info.st_size <= 4096:
+                    raise ValueError("unsafe SSH configuration file")
+            login = user.read_text(encoding="ascii").strip()
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,63}", login):
+                raise ValueError("invalid SSH username")
+            public_key = identity.read_text(encoding="ascii").strip()
+            host_key = known_hosts.read_text(encoding="ascii").strip()
+            key_pattern = r"ssh-ed25519 [A-Za-z0-9+/]+={0,2}"
+            if not re.fullmatch(key_pattern + r"(?: [^\r\n]*)?", public_key):
+                raise ValueError("invalid SSH public key")
+            if not re.fullmatch(re.escape(QLAB_B_SOURCE["ip"]) + " " + key_pattern, host_key):
+                raise ValueError("missing pinned QLab B host key")
+            if not Path("/usr/bin/ssh").is_file():
+                raise ValueError("OpenSSH unavailable")
+        except (OSError, ValueError):
+            raise NetworkTestError(503, "qlab_ssh_unconfigured: QLab B requires a pinned host key and dedicated SSH identity") from None
+
+        # Ignore ambient SSH settings and offer only this agent-backed identity.
+        hosts_file = str(known_hosts.absolute()).replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+        options = [
+            "BatchMode=yes", "IdentitiesOnly=yes", "IdentityAgent=SSH_AUTH_SOCK",
+            "PreferredAuthentications=publickey", "StrictHostKeyChecking=yes",
+            "GlobalKnownHostsFile=/dev/null", f'UserKnownHostsFile="{hosts_file}"',
+            "HostKeyAlgorithms=ssh-ed25519", "PubkeyAcceptedAlgorithms=ssh-ed25519",
+            "CertificateFile=none", "UpdateHostKeys=no",
+            "ClearAllForwardings=yes", "ForwardAgent=no", "ConnectTimeout=3",
+            "ServerAliveInterval=2", "ServerAliveCountMax=2",
+        ]
+        return [
+            "/usr/bin/ssh", "-F", "/dev/null", "-T",
+            *(arg for option in options for arg in ("-o", option)),
+            "-i", str(identity.absolute()), "-l", login, "--", QLAB_B_SOURCE["ip"],
+        ]
 
     def _acquire_host_lock(self) -> None:
         database = self.engine.url.database
@@ -387,6 +448,16 @@ class NetworkTestService:
             result = deepcopy(self._capabilities)
             if self._startup_error:
                 result.update(available=False, error=self._startup_error.detail)
+            remote = dict(id="qlab-b", name=QLAB_B_SOURCE["name"], ip=QLAB_B_SOURCE["ip"],
+                          target=dict(QLAB_B_TARGET), available=False)
+            try:
+                self._ready()
+                self._qlab_ssh_args()
+            except NetworkTestError as exc:
+                remote["error"] = exc.detail
+            else:
+                remote["available"] = True
+            result["origins"] = [dict(id="local", name="Mac watch.me", available=result["available"]), remote]
             return result
 
     async def start_test(self, request: TestRequest) -> dict:
@@ -395,19 +466,20 @@ class NetworkTestService:
             self._ready()
             if self._task is not None and not self._task.done():
                 raise NetworkTestError(409, "test_busy: one network test is already active")
-            if not (await self.capabilities())["available"]:
+            ssh_args = self._qlab_ssh_args() if request.origin == "qlab-b" else None
+            if ssh_args is None and not (await self.capabilities())["available"]:
                 raise NetworkTestError(503, "iperf_unavailable: compatible iperf3 is required")
             record = dict(
                 id=str(uuid4()), status="queued", created_at=_now(), started_at=None,
                 finished_at=None, request=request.model_dump(),
-                source=dict(name="local", ip=None, interface=None, mac=None),
+                source=dict(QLAB_B_SOURCE) if ssh_args is not None else dict(name="local", ip=None, interface=None, mac=None),
                 samples=[], summary=_empty_summary(), error="",
                 directions={name: dict(summary=_empty_summary(), samples=[]) for name in ("send", "receive")},
             )
             self._save(record, insert=True)
             self._record = record
             self._cancel_event = asyncio.Event()
-            self._task = asyncio.create_task(self._run(record), name=f"watch.me network test {record['id']}")
+            self._task = asyncio.create_task(self._run(record, ssh_args), name=f"watch.me network test {record['id']}")
             return deepcopy(record)
 
     async def _stdout(self, record: dict) -> dict | None:
@@ -461,10 +533,7 @@ class NetworkTestService:
             end = raw["end"]
         return end
 
-    async def _execute(self, record: dict) -> None:
-        if self._cancel_event.is_set():
-            return
-        request = record["request"]
+    async def _local_test_source(self, request: dict) -> dict:
         try:
             source = await _local_source(request["target"])
             if not isinstance(source, dict):
@@ -487,17 +556,14 @@ class NetworkTestService:
             observed_source["ip"] = str(ip)
             if any(value is not None and not isinstance(value, str) for value in observed_source.values()):
                 raise ValueError("invalid local source fields")
-            record["source"] = observed_source
+            return observed_source
         except NetworkTestError:
             raise
         except Exception as exc:
             raise NetworkTestError(503, "source_unavailable: cannot determine local source") from exc
-        if self._cancel_event.is_set():
-            return
-        record.update(status="running", started_at=_now())
-        self._save(record)
+    def _local_test_args(self, request: dict, ip: str) -> list[str]:
         args = [self.binary_path, "--client", request["target"], "--port", str(request["port"]),
-                "--bind", str(ip), "--version4", "--time", str(request["duration"]),
+                "--bind", ip, "--version4", "--time", str(request["duration"]),
                 "--bitrate", f"{request['rate_mbps']}M", "--interval", "1",
                 "--connect-timeout", "3000",
                 "--json-stream", "--json-stream-full-output", "--forceflush"]
@@ -510,13 +576,30 @@ class NetworkTestService:
         # iperf rejects a client receive timeout in pure sending mode.
         if request["direction"] != "send":
             args.extend(("--rcv-timeout", "5000"))
-        self._process = await _spawn(*args)
+        return args
+
+    async def _execute(self, record: dict, ssh_args: list[str] | None) -> None:
+        if self._cancel_event.is_set():
+            return
+        request = record["request"]
+        if ssh_args is None:
+            record["source"] = await self._local_test_source(request)
+            args = self._local_test_args(request, record["source"]["ip"])
+        else:
+            args = [*ssh_args, "watch-me-iperf-v1", request["protocol"], request["direction"],
+                    str(request["duration"]), str(request["rate_mbps"])]
+        if self._cancel_event.is_set():
+            return
+        record.update(status="running", started_at=_now())
+        self._save(record)
+        self._process = await _spawn(*args, keep_stdin=ssh_args is not None)
         tasks = [asyncio.create_task(self._stdout(record)), asyncio.create_task(_read_limited(self._process.stderr, STDERR_CAP))]
         try:
             end, stderr = await asyncio.gather(*tasks)
             returncode = await self._process.wait()
             if returncode != 0:
-                raise NetworkTestError(502, f"iperf_error: exit {returncode}: " + stderr.decode("utf-8", "replace")[:1000])
+                code = "qlab_ssh_error" if ssh_args is not None and returncode == 255 else "iperf_error"
+                raise NetworkTestError(502, f"{code}: exit {returncode}: " + stderr.decode("utf-8", "replace")[:1000])
             if end is None:
                 raise NetworkTestError(502, "unsupported_output: missing iperf summary")
             for name, suffix in (("send", ""), ("receive", "_bidir_reverse")) if request["direction"] == "both" else ((request["direction"], ""),):
@@ -528,8 +611,8 @@ class NetworkTestService:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def _run(self, record: dict) -> None:
-        worker = asyncio.create_task(self._execute(record))
+    async def _run(self, record: dict, ssh_args: list[str] | None) -> None:
+        worker = asyncio.create_task(self._execute(record, ssh_args))
         cancelled = asyncio.create_task(self._cancel_event.wait())
         status, error = "failed", "test_failed: service task ended unexpectedly"
         try:

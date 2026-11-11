@@ -88,6 +88,9 @@ def test_start_is_explicit_and_cancel_preserves_terminal_state(api):
     {"target": "example.org"}, {"target": "8.8.8.8"}, {"target": "127.0.0.1"},
     {"target": "192.168.0.8", "duration": 31}, {"target": "192.168.0.8", "rate_mbps": 201},
     {"target": "192.168.0.8", "command": "unsafe"}, {"target": "192.168.0.8", "duration": True},
+    {"origin": "arbitrary-ssh-host", "target": "192.168.0.241"},
+    {"origin": "qlab-b", "target": "192.168.0.8"},
+    {"origin": "qlab-b", "target": "192.168.0.241", "port": 22},
 ])
 def test_api_rejects_invalid_or_extra_parameters_without_launching(api, payload):
     assert request(api, "/api/network-tests", "POST", payload)[0] == 422
@@ -127,6 +130,17 @@ def test_path_is_read_only_and_never_launches_a_test(api, monkeypatch):
     assert body["target_node_id"] == "target"
     assert body["path_link_ids"] == []
     assert request(api, "/api/network-tests/path?target=example.org")[0] == 422
+    assert api.network_test_service.started == []
+
+
+def test_qlab_path_uses_configured_source_and_never_opens_ssh(api, monkeypatch):
+    async def local_source(_target):
+        pytest.fail("remote origin must not use the watch.me Mac route")
+    monkeypatch.setattr(api, "get_local_source", local_source)
+    status, body = request(api, "/api/network-tests/path?origin=qlab-b&target=192.168.0.241")
+    assert status == 200 and body["source"]["ip"] == "192.168.0.8"
+    assert body["status"] == "unknown"
+    assert request(api, "/api/network-tests/path?origin=qlab-b&target=192.168.0.8")[0] == 422
     assert api.network_test_service.started == []
 
 

@@ -4,7 +4,7 @@ import asyncio
 from ipaddress import IPv4Address, ip_address
 import logging
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -25,7 +25,7 @@ from .snmp_live import SnmpSeedConfig, discover_seed
 from .state import WatchMeState
 from .storage import default_database_url
 from .persistence_merge import ConcurrentStateError
-from .network_test import NetworkTestError, NetworkTestService, TestRequest
+from .network_test import QLAB_B_SOURCE, NetworkTestError, NetworkTestService, TestRequest
 from .network_path import build_network_path, get_local_source
 
 
@@ -137,7 +137,7 @@ async def startup() -> None:
     state.reload()
     load_persisted_seed_configs()
     if state.store is not None:
-        candidate = NetworkTestService(state.store.engine)
+        candidate = NetworkTestService(state.store.engine, qlab_ssh_dir=ROOT_DIR / "data" / "network-test-ssh")
         try:
             await candidate.start()
         except Exception:
@@ -243,13 +243,14 @@ async def network_test_config(response: Response) -> dict[str, Any]:
 
 
 @app.get("/api/network-tests/path")
-async def network_test_path(target: str, response: Response) -> dict[str, Any]:
+async def network_test_path(target: str, response: Response, origin: Literal["local", "qlab-b"] = "local") -> dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
     try:
-        validated = TestRequest(target=target)
+        validated = TestRequest(target=target, origin=origin)
     except ValueError:
-        raise HTTPException(status_code=422, detail="Enter a private unicast IPv4 destination") from None
-    source = await get_local_source(validated.target)
+        detail = "QLab B tests are limited to the configured QNAP" if origin == "qlab-b" else "Enter a private unicast IPv4 destination"
+        raise HTTPException(status_code=422, detail=detail) from None
+    source = dict(QLAB_B_SOURCE) if origin == "qlab-b" else await get_local_source(validated.target)
     state.reload()
     return {
         **build_network_path(state.devices, state.links, source, validated.target),

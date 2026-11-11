@@ -1,3 +1,3 @@
-current_sprint: watch-me-real-network-test
-prompt_path: 00_infos/runtime/loops/watch-me-real-network-test-state.yaml
-state_path: 00_infos/runtime/loops/watch-me-real-network-test-state.yaml
+current_sprint: watch-me-qlab-speed-test
+prompt_path: 00_infos/runtime/loops/watch-me-qlab-speed-test-state.yaml
+state_path: 00_infos/runtime/loops/watch-me-qlab-speed-test-state.yaml

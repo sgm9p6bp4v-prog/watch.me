@@ -2,9 +2,10 @@
 
 ## Scope
 
-- Origin is the Mac running watch.me. The actual route-selected IPv4 address is bound explicitly in iperf3; another device cannot be selected as origin.
+- The default origin is the Mac running watch.me. The actual route-selected IPv4 address is bound explicitly in iperf3.
+- The optional QLab B origin runs iperf3 on QLab B (192.168.0.8), only against the QNAP TS-431X2 (192.168.0.241:5201). See the [QLab B setup](qlab-b-speed-test.md).
 - Destination is an explicitly selected RFC1918 IPv4 address running a compatible iperf3 server. SSH, SNMP and an imported seed alone do not provide that server.
-- The existing local iperf3 binary is used. No installation or download is performed.
+- The existing iperf3 binary on the selected origin is used. No installation or download is performed by watch.me.
 - Loading the page, reading history or viewing the map never starts a traffic test.
 
 ## Operation
@@ -14,6 +15,8 @@ On QLab B, start the already installed tool with `iperf3 -s -p 5201`. The confir
 On this Mac, start watch.me using `./scripts/run_watch.me.sh` from a normal macOS Terminal and leave that Terminal open. On 2026-11-10, the same client command succeeded directly but returned `No route to host` when launched by the detached coding-session backend. Restarting the backend from Terminal made the app's one-second remote TCP test succeed. Do not replace this working Terminal-owned process with a detached coding-tool process without revalidating LAN access. No firewall or privacy settings were changed. See [Apple's local-network privacy guidance](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy) for execution-context differences; the precise OS denial mechanism was not logged.
 
 Open Dashboard -> Speed test. Start test explicitly launches an asynchronous client. Stop test terminates and reaps that client. Closing the overlay makes a best-effort cancellation request; the backend watchdog still bounds the lifetime if the browser disappears before a cancellation is delivered. Reopening reconnects to an active run, if any.
+
+For QLab B, Stop closes the SSH input channel to signal the restricted runner. If the SSH connection is already broken, the independent runner watchdog bounds the remaining execution time. A configured profile is not a claim that SSH is currently reachable or authenticated.
 
 Defaults: TCP, send, 10 seconds, target rate 50 Mbit/s, port 5201. The rate is a pacing target, not proof of link capacity and not an exact instantaneous bandwidth ceiling. There is one active test at a time. Duration is capped at 30 seconds, single-direction target rate at 200 Mbit/s, bidirectional target rate at 100 Mbit/s per direction (200 Mbit/s combined). Payload overhead and unrelated network traffic are additional.
 

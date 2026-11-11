@@ -272,7 +272,7 @@ test("embedded preview hides only its navigation and reserves close-button clear
   assert.equal(standalone.messages.length, 0);
   assert.equal(embedded.context.resolveHost("QLab B").ip, "192.168.0.8");
   assert.doesNotMatch(previewScript, /const realTest|updateSimulation/);
-  assert.match(preview, /id="source"[^>]*readonly/);
+  assert.match(preview, /<select id="source"[^>]*disabled/);
 });
 
 test("first Escape closes an open combobox, second Escape requests parent closure", () => {

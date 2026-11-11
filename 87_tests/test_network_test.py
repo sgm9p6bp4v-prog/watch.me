@@ -5,6 +5,7 @@ from copy import deepcopy
 import json
 from pathlib import Path
 import socket
+import sys
 
 import pytest
 from pydantic import ValidationError
@@ -145,10 +146,143 @@ def test_invalid_request_options(values):
 
 
 def test_request_defaults_and_boundaries():
-    assert request().model_dump() == dict(target="192.168.0.8", port=5201, protocol="TCP", direction="send", duration=10, rate_mbps=50)
+    assert request().model_dump() == dict(target="192.168.0.8", origin="local", port=5201, protocol="TCP", direction="send", duration=10, rate_mbps=50)
     for target in ("10.0.0.1", "172.16.0.1", "172.31.255.254", "192.168.0.8"):
         assert TestRequest(target=target, duration=30, rate_mbps=200).target == target
     assert request(direction="both", rate_mbps=100).rate_mbps == 100
+
+
+@pytest.fixture
+def qlab_profile(tmp_path, monkeypatch):
+    path = tmp_path / "SSH profile"
+    path.mkdir(mode=0o700)
+    (path / "user").write_text("qlab\n")
+    (path / "identity.pub").write_text("ssh-ed25519 AAAA dedicated-test\n")
+    (path / "known_hosts").write_text("192.168.0.8 ssh-ed25519 BBBB\n")
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/test/agent.sock")
+    return path
+
+
+def test_qlab_run_uses_only_restricted_ssh_and_persists_origin(engine, fakes, qlab_profile):
+    async def scenario():
+        service = NetworkTestService(engine, binary_path="", qlab_ssh_dir=qlab_profile)
+        await service.start()
+        try:
+            config = await service.capabilities()
+            assert not config["available"]
+            assert config["origins"][1]["available"]
+            assert not fakes["calls"]
+            run = await service.start_test(TestRequest(origin="qlab-b", target="192.168.0.241",
+                                                       duration=1, rate_mbps=1))
+            result = await done(service)
+            assert result["id"] == run["id"] and result["status"] == "succeeded"
+            assert result["source"] == nt.QLAB_B_SOURCE
+            assert service.list_runs()[0]["request"]["origin"] == "qlab-b"
+            assert "source_target" not in fakes
+            ((argv, kwargs),) = fakes["calls"]
+            assert argv[:4] == ("/usr/bin/ssh", "-F", "/dev/null", "-T")
+            assert "BatchMode=yes" in argv and "IdentitiesOnly=yes" in argv
+            assert "StrictHostKeyChecking=yes" in argv and "ClearAllForwardings=yes" in argv
+            assert f'UserKnownHostsFile="{qlab_profile}/known_hosts"' in argv
+            assert argv[-8:] == ("qlab", "--", "192.168.0.8", "watch-me-iperf-v1", "TCP", "send", "1", "1")
+            assert kwargs["stdin"] == asyncio.subprocess.PIPE
+        finally:
+            await service.shutdown()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("reason", ["missing_config", "wrong_host", "unsafe_login", "writable_key", "missing_agent"])
+def test_qlab_misconfiguration_never_starts_traffic(engine, fakes, qlab_profile, monkeypatch, reason):
+    if reason == "missing_config":
+        (qlab_profile / "user").unlink()
+    elif reason == "wrong_host":
+        (qlab_profile / "known_hosts").write_text("192.168.0.9 ssh-ed25519 BBBB\n")
+    elif reason == "unsafe_login":
+        (qlab_profile / "user").write_text("-oProxyCommand=anything\n")
+    elif reason == "writable_key":
+        (qlab_profile / "identity.pub").chmod(0o666)
+    else:
+        monkeypatch.delenv("SSH_AUTH_SOCK")
+
+    async def scenario():
+        service = NetworkTestService(engine, binary_path="", qlab_ssh_dir=qlab_profile)
+        await service.start()
+        try:
+            config = await service.capabilities()
+            assert not config["origins"][1]["available"]
+            with pytest.raises(NetworkTestError, match="qlab_ssh_unconfigured"):
+                await service.start_test(TestRequest(origin="qlab-b", target="192.168.0.241"))
+            assert not fakes["calls"] and not service.list_runs()
+        finally:
+            await service.shutdown()
+    asyncio.run(scenario())
+
+
+def test_qlab_transport_failure_is_not_a_completed_measurement(engine, fakes, qlab_profile):
+    async def scenario():
+        fakes["factory"] = lambda: Process(stderr=b"Host key verification failed.", returncode=255)
+        service = NetworkTestService(engine, binary_path="", qlab_ssh_dir=qlab_profile)
+        await service.start()
+        try:
+            await service.start_test(TestRequest(origin="qlab-b", target="192.168.0.241"))
+            result = await done(service)
+            assert result["status"] == "failed"
+            assert result["error"].startswith("qlab_ssh_error:")
+            assert result["summary"]["received_bps"] is None
+        finally:
+            await service.shutdown()
+    asyncio.run(scenario())
+
+
+def test_qlab_protocol_round_trip_with_real_runner_but_no_network(engine, tmp_path, monkeypatch):
+    import shutil
+
+    runner = tmp_path / "qlab_iperf_runner.pl"
+    shutil.copyfile(Path(__file__).resolve().parents[1] / "watch_me/remote" / runner.name, runner)
+    stream, _ = output("receive", "TCP")
+    client = tmp_path / "fake-iperf3"
+    client.write_text(
+        "#!/usr/bin/perl\n"
+        "die 'wrong endpoints' unless join(' ', @ARGV[0..5]) eq '--client 192.168.0.241 --port 5201 --bind 192.168.0.8';\n"
+        "die 'wrong reverse flags' unless grep { $_ eq '--reverse' } @ARGV;\n"
+        "die 'wrong bitrate' unless grep { $_ eq '1M' } @ARGV;\n"
+        f"print pack('H*', '{stream.hex()}');\n",
+    )
+    client.chmod(0o700)
+    bridge = tmp_path / "fake-ssh.py"
+    bridge.write_text(
+        "import os, sys\n"
+        "os.environ['SSH_ORIGINAL_COMMAND'] = ' '.join(sys.argv[1:])\n"
+        f"os.execv('/usr/bin/perl', ['/usr/bin/perl', {str(runner)!r}, {str(client)!r}])\n",
+    )
+
+    async def scenario():
+        service = NetworkTestService(engine, binary_path="")
+        monkeypatch.setattr(service, "_qlab_ssh_args", lambda: [sys.executable, str(bridge)])
+        await service.start()
+        try:
+            await service.start_test(TestRequest(origin="qlab-b", target="192.168.0.241",
+                                                direction="receive", duration=1, rate_mbps=1))
+            result = await done(service)
+            assert result["status"] == "succeeded", result["error"]
+            assert result["summary"]["received_bps"] == 7_900_000
+            assert result["samples"][0]["sent_bps"] is None
+            assert result["samples"][0]["received_bps"] == 8_000_000
+        finally:
+            await service.shutdown()
+    asyncio.run(scenario())
+
+
+def test_remote_cancellation_signals_eof_and_waits_for_ssh_exit():
+    async def scenario():
+        process = Process(hanging=True)
+        class Channel:
+            def close(self):
+                process.finish(0)
+        process.stdin = Channel()
+        await nt._terminate(process)
+        assert process.waited and not process.terminated and not process.killed
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("direction", ["send", "receive", "both"])

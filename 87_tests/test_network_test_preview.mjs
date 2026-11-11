@@ -8,13 +8,27 @@ import vm from "node:vm";
 const html=readFileSync(new URL("../watch_me/previews/network-test.html",import.meta.url),"utf8");
 const script=readFileSync(new URL("../watch_me/previews/network-test.js",import.meta.url),"utf8");
 const config={available:true,binary_version:"iperf 3.21",targets:[{name:"QLab B",ip:"192.168.0.8"}],runs:[]};
+const qnap={name:"QNAP TS-431X2",ip:"192.168.0.241",port:5201};
+const qlab={id:"qlab-b",name:"QLab B",ip:"192.168.0.8",available:true,target:qnap};
+const remoteConfig={...config,origins:[{id:"local",name:"Mac watch.me",available:true},qlab]};
 const graph={status:"inferred",reason:"One topology candidate",warnings:["Inferred topology, not a packet trace"],source:{name:"Mac watch.me",ip:"192.168.0.242",interface:"en12"},source_node_id:"mac",target_node_id:"qlab",path_node_ids:["mac","switch","qlab"],path_link_ids:["a","b"],nodes:[{id:"mac",name:"Mac watch.me",ip:"192.168.0.242",x:0,y:0},{id:"switch",name:"Rack201",ip:"192.168.100.201",x:240,y:120},{id:"qlab",name:"QLab B",ip:"192.168.0.8",mac:"02:00:00:00:00:08",x:480,y:0}],links:[{id:"a",from_device_id:"mac",to_device_id:"switch",status:"confirmed",confidence:90},{id:"b",from_device_id:"switch",to_device_id:"qlab",status:"observed",confidence:60}]};
+const remoteGraph={...graph,source:{name:qlab.name,ip:qlab.ip},source_node_id:"qlab",target_node_id:"qnap",
+  path_node_ids:["qlab","switch","qnap"],path_link_ids:["b","c"],
+  nodes:[...graph.nodes,{id:"qnap",name:qnap.name,ip:qnap.ip,x:480,y:240}],
+  links:[...graph.links,{id:"c",from_device_id:"switch",to_device_id:"qnap",status:"confirmed",confidence:90}]};
+const pathURL="/api/network-tests/path?target="+qnap.ip+"&origin=qlab-b";
 function run(status="queued") {
   return {id:"test-1",status,created_at:"2026-11-09T12:00:00Z",started_at:"2026-11-09T12:00:01Z",request:{target:"192.168.0.8",port:5201,protocol:"TCP",direction:"send",duration:10,rate_mbps:50},source:{ip:"192.168.0.242"},samples:[],summary:{},error:"",directions:{send:{samples:[],summary:{}},receive:{samples:[],summary:{}}}};
 }
+function forRequest(request,status="queued") {
+  const result={...run(status),request};
+  if(request.origin==="qlab-b")result.source=remoteGraph.source;
+  return result;
+}
+const remoteRequest={origin:"qlab-b",target:qnap.ip,port:qnap.port,protocol:"TCP",direction:"send",duration:1,rate_mbps:1};
 function harness(options={}) {
   const elements=new Map(),timers=new Map(),requests=[];
-  let activeElement=null,nextTimer=0,serverRun=run();
+  let activeElement=null,nextTimer=0,serverRun=options.initialRun||run();
   class Element {
     constructor(id="") {
       this.id=id;this.children=[];this.attributes={};this.dataset={};this.listeners={};this.value="";this.textContent="";this.hidden=false;this.disabled=false;this.style={setProperty(){}};
@@ -41,9 +55,15 @@ function harness(options={}) {
   }
   const get=id=>{if(!elements.has(id))elements.set(id,new Element(id));return elements.get(id);};
   for(const match of html.matchAll(/\bid="([^"]+)"/g))get(match[1]);
-  for(const [id,value] of Object.entries({source:"Mac watch.me",target:"192.168.0.8",port:"5201",duration:"10",rate:"50"}))get(id).value=value;
+  for(const [id,value] of Object.entries({source:"local",target:"192.168.0.8",port:"5201",duration:"10",rate:"50"}))get(id).value=value;
   get("targetOptions").hidden=true;get("chart").dataset.chart="pills";
   const protocol={value:"TCP"},direction={value:"send"};
+  const radios=Object.entries({protocol:["TCP","UDP"],direction:["send","receive","both"]}).flatMap(([name,values])=>
+    values.map(value=>{
+      const input=Object.assign(new Element(),{name,value}),group=name==="protocol"?protocol:direction;
+      Object.defineProperty(input,"checked",{get:()=>group.value===value,set:checked=>{if(checked)group.value=value;}});
+      return input;
+    }));
   const resultButtons=["send","receive"].map(value=>{const button=get(value+"ResultButton");button.dataset.resultDirection=value;return button;});
   const window={parent:null,location:{origin:"http://watch-me.test"},listeners:{},addEventListener(n,fn){(this.listeners[n]??=[]).push(fn);}};
   window.parent=window;
@@ -52,16 +72,19 @@ function harness(options={}) {
     URL:{createObjectURL:()=>"blob:fixture",revokeObjectURL(){}},
     setTimeout:fn=>{const id=++nextTimer;timers.set(id,fn);return id;},clearTimeout:id=>timers.delete(id),
     ResizeObserver:class{observe(){}},
-    document:{getElementById:get,createElement:()=>new Element(),createElementNS:()=>new Element(),createTextNode:text=>({textContent:text}),querySelectorAll:selector=>selector==="#historyRows .history-open"?get("historyRows").children.flatMap(row=>row.children[0]?.children||[]).filter(child=>child.className==="history-open"):selector==="[data-result-direction]"?resultButtons:[],querySelector:s=>s.includes("protocol")?protocol:direction,addEventListener(){},body:new Element(),get activeElement(){return activeElement;}},
+    document:{getElementById:get,createElement:()=>new Element(),createElementNS:()=>new Element(),createTextNode:text=>({textContent:text}),querySelectorAll:selector=>selector==="#historyRows .history-open"?get("historyRows").children.flatMap(row=>row.children[0]?.children||[]).filter(child=>child.className==="history-open"):selector==="[data-result-direction]"?resultButtons:selector.startsWith("input[name=")?radios:[],querySelector:s=>s.includes("protocol")?protocol:direction,addEventListener(){},body:new Element(),get activeElement(){return activeElement;}},
     fetch:async(path,request={})=>{
       requests.push({path,...request});
       let data,status=200;
       if(options.offline)throw new Error("offline fixture");
       if(path==="/api/network-tests/config")data={...config,...options.config};
-      else if(path.startsWith("/api/network-tests/path"))data=graph;
+      else if(path.startsWith("/api/network-tests/path"))data=options.pathResponse ? await options.pathResponse(path) : path===pathURL?remoteGraph:graph;
       else if(path==="/api/network-tests"&&request.method==="POST") {
         if(options.startError){data={detail:"server busy"};status=409;}
-        else {serverRun=run();serverRun.request=JSON.parse(request.body);data=serverRun;}
+        else {
+          if(options.startResponse)await options.startResponse;
+          serverRun=forRequest(JSON.parse(request.body));data=serverRun;
+        }
       } else if(path.endsWith("/cancel")){
         if(options.cancelResponse)await options.cancelResponse;
         serverRun={...serverRun,status:"cancelled"};data=serverRun;
@@ -75,12 +98,15 @@ function harness(options={}) {
     }
   });
   vm.runInContext(script,context);
-  return {get,context,requests,direction,protocol,window,timers,read:code=>vm.runInContext(code,context),flush:()=>new Promise(setImmediate),setRun:value=>{serverRun=value;}};
+  return {get,context,requests,direction,protocol,radios,window,timers,
+    chooseOrigin:id=>{get("source").value=id;get("source").fire("change");},
+    read:code=>vm.runInContext(code,context),flush:()=>new Promise(setImmediate),setRun:value=>{serverRun=value;}};
 }
 
-test("real page has no fixture result or simulation and fixes the source to this Mac",()=>{
+test("real page has no fixture result or simulation and labels the source select",()=>{
   new vm.Script(script);
-  assert.match(html,/id="source"[^>]*readonly/);
+  assert.match(html,/<label[^>]*for="source">Source<\/label>/);
+  assert.match(html,/<select id="source"[^>]*>/);
   assert.match(html,/connect-src 'self'/);
   assert.match(html,/script-src 'self'/);
   assert.match(html,/type="module" src="\/assets\/network-test.js/);
@@ -210,25 +236,150 @@ test("bidirectional results expose independent send and receive measurements",as
   assert.match(h.get("historyRows").children[0].children[3].textContent,/Send 9.00 \/ Receive 20.00/);
 });
 
-test("browser verifies real API flow, map copy and narrow view without generating network traffic",{
-  skip:!process.env.WATCH_ME_BROWSER_PROOF_DIR,timeout:60000
-},async t=>{
+test("QLab B uses its fixed target, low initial limits, and a separate local draft",async()=>{
+  const h=harness({config:{...remoteConfig,targets:[{name:"Twin",ip:"192.168.0.7"},{name:"Twin",ip:"192.168.0.8"}]}});await h.flush();
+  h.get("target").value="Twin";h.get("target").focus();h.get("targetOptions").children[1].click();
+  h.get("port").value="5202";h.get("duration").value="20";h.get("rate").value="75";
+  h.protocol.value="UDP";h.direction.value="receive";
+  h.chooseOrigin("qlab-b");
+  assert.equal(h.get("target").value,qnap.name);
+  assert.equal(h.get("target").disabled,true);
+  assert.equal(h.get("targetToggle").hidden,true);
+  assert.equal(h.get("port").readOnly,true);
+  assert.equal(Number(h.get("port").value),5201);
+  assert.equal(Number(h.get("duration").value),1);
+  assert.equal(Number(h.get("rate").value),1);
+  assert.equal(h.get("iperfVersion").textContent,"SSH configured · Unverified");
+  await h.context.refreshPath();
+  assert.equal(h.requests.at(-1).path,pathURL);
+  assert.match(h.get("targetAttachment").textContent,/QLab B → Rack201 → QNAP/);
+  assert.equal(h.requests.some(r=>r.method==="POST"),false);
+  await h.context.submitTest({preventDefault(){}});
+  const start=h.requests.find(r=>r.path==="/api/network-tests"&&r.method==="POST");
+  assert.deepEqual(JSON.parse(start.body),remoteRequest);
+  assert.equal(h.get("source").disabled,true);
+  h.chooseOrigin("local");
+  assert.equal(h.get("source").value,"qlab-b");
+  await h.context.submitTest({preventDefault(){}});
+  h.chooseOrigin("local");
+  assert.equal(h.get("source").disabled,false);
+  assert.equal(h.get("target").value,"Twin");
+  assert.equal(h.context.resolveHost("Twin").ip,"192.168.0.8");
+  assert.equal(h.get("targetToggle").hidden,false);
+  assert.equal(h.get("port").readOnly,false);
+  await h.context.submitTest({preventDefault(){}});
+  const local=h.requests.filter(r=>r.path==="/api/network-tests"&&r.method==="POST").at(-1);
+  assert.deepEqual(JSON.parse(local.body),{target:"192.168.0.8",port:5202,protocol:"UDP",direction:"receive",duration:20,rate_mbps:75});
+});
+
+test("unconfigured QLab B cannot start, while its availability is independent of local iperf",async()=>{
+  const error="QLab B SSH access is not configured";
+  const h=harness({config:{origins:[remoteConfig.origins[0],{...qlab,available:false,error}]}});await h.flush();
+  h.chooseOrigin("qlab-b");
+  assert.equal(h.get("runButton").disabled,true);
+  assert.equal(h.get("originStatus").textContent,error);
+  await h.context.submitTest({preventDefault(){}});
+  assert.equal(h.requests.some(r=>r.method==="POST"),false);
+  h.chooseOrigin("local");
+  assert.equal(h.get("runButton").disabled,false);
+  const remoteOnly=harness({config:{available:false,binary_version:null,origins:[{...remoteConfig.origins[0],available:false},qlab]}});await remoteOnly.flush();
+  assert.equal(remoteOnly.get("runButton").disabled,true);
+  remoteOnly.chooseOrigin("qlab-b");
+  assert.equal(remoteOnly.get("runButton").disabled,false);
+});
+
+test("origin cannot change while a remote start is pending",async()=>{
+  let finish;
+  const h=harness({config:remoteConfig,startResponse:new Promise(resolve=>{finish=resolve;})});await h.flush();
+  h.chooseOrigin("qlab-b");
+  const starting=h.context.submitTest({preventDefault(){}});
+  assert.equal(h.get("source").disabled,true);
+  h.chooseOrigin("local");
+  assert.equal(h.get("source").value,"qlab-b");
+  finish();await starting;
+  assert.equal(h.get("source").disabled,true);
+});
+
+test("reopening an active remote run restores origin and exact settings",async()=>{
+  const active=forRequest({...remoteRequest,protocol:"UDP",direction:"both",duration:7,rate_mbps:93},"running");
+  const h=harness({config:{...remoteConfig,runs:[active]},initialRun:active});await h.flush();
+  assert.equal(h.get("source").value,"qlab-b");
+  assert.equal(h.get("source").disabled,true);
+  assert.equal(h.get("testSettings").disabled,true);
+  assert.equal(h.get("target").value,qnap.name);
+  assert.equal(h.protocol.value,"UDP");
+  assert.equal(h.direction.value,"both");
+  assert.equal(Number(h.get("duration").value),7);
+  assert.equal(Number(h.get("rate").value),93);
+  assert.equal(Number(h.get("rate").max),100);
+  assert.equal(h.get("rateMax").textContent,"100 Mbit/s");
+  assert.equal(h.requests.at(-1).path,pathURL);
+  assert.equal(h.requests.some(r=>r.method==="POST"),false);
+  h.setRun({...active,status:"succeeded"});await h.context.pollActive();
+  assert.equal(h.get("source").disabled,false);
+  h.get("rate").value="101";
+  await h.context.submitTest({preventDefault(){}});
+  assert.equal(h.requests.some(r=>r.method==="POST"),false);
+});
+
+test("history and selected topology keep their own endpoints and directions",async()=>{
+  const previous=forRequest({...remoteRequest,direction:"receive"},"succeeded");
+  const h=harness({config:{...remoteConfig,runs:[previous]},initialRun:previous});await h.flush();
+  assert.equal(h.get("source").value,"local");
+  assert.equal(h.get("target").value,"192.168.0.8");
+  const hosts="QLab B (192.168.0.8) ← QNAP TS-431X2 (192.168.0.241:5201)";
+  assert.equal(h.get("resultHosts").textContent,hosts);
+  assert.equal(h.get("historyRows").children[0].children[0].children[0].textContent,hosts);
+  h.chooseOrigin("qlab-b");await h.context.refreshPath();
+  const local=run("succeeded");local.id="local-run";h.setRun(local);
+  await h.context.selectRun(local.id);
+  assert.equal(h.get("resultHosts").textContent,"Mac watch.me (192.168.0.242) → 192.168.0.8:5201");
+  assert.equal(h.get("source").value,"qlab-b");
+  assert.equal(h.get("routeSourceMeta").textContent,qlab.ip);
+  assert.equal(h.get("target").value,qnap.name);
+  assert.match(h.get("targetAttachment").textContent,/QLab B → Rack201 → QNAP/);
+});
+
+test("remote topology discards delayed local paths and rejects a local-source response",async()=>{
+  let resolveLocal;
+  const localPath=new Promise(resolve=>{resolveLocal=resolve;});
+  const options={config:remoteConfig,pathResponse:path=>path===pathURL?remoteGraph:localPath};
+  const h=harness(options);await h.flush();h.chooseOrigin("qlab-b");await h.context.refreshPath();
+  resolveLocal(graph);await h.flush();
+  assert.equal(h.read("pathData.source.ip"),qlab.ip);
+  assert.equal(h.get("routeSourceMeta").textContent,qlab.ip);
+  options.pathResponse=()=>graph;await h.context.refreshPath();
+  assert.equal(h.get("pathMap").children.length,0);
+  assert.equal(h.get("targetAttachment").textContent,"Unknown");
+  assert.match(h.get("pathEvidence").textContent,/Topology for QLab B is unavailable/);
+});
+
+test("browser verifies both origins, map copy and narrow view using intercepted requests only",{
+  skip:!process.env.WATCH_ME_BROWSER_PROOF_DIR&&!process.env.WATCH_ME_BROWSER_TEST,timeout:60000
+},async()=>{
   const {chromium}=createRequire(import.meta.url)(process.env.WATCH_ME_PLAYWRIGHT_MODULE||"/Users/francescos-dienstrechner/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright");
-  const browser=await chromium.launch({headless:true,executablePath:process.env.WATCH_ME_CHROME_EXECUTABLE||"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"});
+  const browser=await chromium.launch({headless:true,args:["--disable-background-networking","--host-resolver-rules=MAP * ~NOTFOUND"],executablePath:process.env.WATCH_ME_CHROME_EXECUTABLE||"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"});
   try {
     for(const width of [1280,310]) {
-      const page=await browser.newPage({viewport:{width,height:900}});
-      const errors=[],writes=[];let record=null;
+      const page=await browser.newPage({viewport:{width,height:900},serviceWorkers:"block"});
+      const errors=[],writes=[],paths=[];let record=null;
       page.on("pageerror",error=>errors.push(error.message));
-      await page.route("http://watch-me.test/**",async route=>{
+      await page.route("**/*",async route=>{
         const url=new URL(route.request().url()),method=route.request().method();
+        if(url.origin!=="http://watch-me.test")return route.abort();
         if(url.pathname==="/preview/network-test")return route.fulfill({body:html,contentType:"text/html"});
         if(url.pathname==="/assets/network-test.js")return route.fulfill({body:script,contentType:"text/javascript"});
         if(url.pathname.includes("favicon"))return route.fulfill({status:204});
-        if(url.pathname==="/api/network-tests/config")return route.fulfill({json:config});
-        if(url.pathname==="/api/network-tests/path")return route.fulfill({json:graph});
+        if(url.pathname==="/api/network-tests/config")return route.fulfill({json:remoteConfig});
+        if(url.pathname==="/api/network-tests/path") {
+          const path=url.pathname+url.search;paths.push(path);
+          return route.fulfill({json:path===pathURL?remoteGraph:graph});
+        }
         if(url.pathname==="/api/network-tests"&&method==="POST") {
-          const request=route.request().postDataJSON();writes.push(request);record=run("running");record.request={...record.request,...request};record.samples=[{start:0,end:1,seconds:1,sent_bps:25000000,received_bps:null}];
+          const request=route.request().postDataJSON();writes.push(request);record=forRequest(request,"running");
+          record.samples=[request.direction==="receive"
+            ? {start:0,end:1,seconds:1,sent_bps:null,received_bps:1042136}
+            : {start:0,end:1,seconds:1,sent_bps:25000000,received_bps:null}];
           if(request.direction==="both") {
             record.directions.send={samples:record.samples,summary:{received_bps:24000000,received_bytes:3000000,seconds:1}};
             record.directions.receive={samples:[{start:0,end:1,seconds:1,sent_bps:null,received_bps:20000000}],summary:{received_bps:20000000,received_bytes:2500000,seconds:1}};
@@ -248,6 +399,7 @@ test("browser verifies real API flow, map copy and narrow view without generatin
       await page.getByRole("button",{name:"Start test",exact:true}).click();
       await page.getByRole("button",{name:"Stop test",exact:true}).waitFor();
       assert.equal(writes.length,1);
+      assert.equal("origin" in writes[0],false);
       await page.waitForFunction(()=>document.querySelector("#currentRate").textContent==="25.00");
       assert.equal(await page.locator("#receivedRate").textContent(),"n/a");
       await page.getByRole("button",{name:"Map",exact:true}).click();
@@ -266,8 +418,38 @@ test("browser verifies real API flow, map copy and narrow view without generatin
       assert.equal(writes[1].direction,"both");
       await page.getByRole("button",{name:"Stop test",exact:true}).click();
       await page.waitForFunction(()=>document.querySelector("#resultStatus").textContent==="Stopped");
+      const source=page.getByRole("combobox",{name:"Source",exact:true});
+      await page.locator("#target").fill("192.168.1.17");
+      await page.locator("#port").fill("5202");
+      await source.selectOption("qlab-b");
+      assert.equal(await page.locator("#target").inputValue(),qnap.name);
+      assert.equal(await page.locator("#target").isDisabled(),true);
+      assert.equal(await page.locator("#port").evaluate(input=>input.readOnly),true);
+      assert.equal(await page.locator("#duration").inputValue(),"1");
+      assert.equal(await page.locator("#rate").inputValue(),"1");
+      assert.equal(writes.length,2);
+      await page.waitForFunction(()=>document.querySelector("#targetAttachment").textContent.includes("QNAP TS-431X2"));
+      assert.ok(paths.includes(pathURL));
+      assert.equal(await page.locator("#pathMap line[stroke='#218a94']").count(),2);
+      await page.getByRole("radio",{name:"Receive",exact:true}).check();
+      await page.getByRole("button",{name:"Start test",exact:true}).click();
+      await page.getByRole("button",{name:"Stop test",exact:true}).waitFor();
+      assert.deepEqual(writes[2],{...remoteRequest,direction:"receive"});
+      assert.equal(await source.isDisabled(),true);
+      await page.getByRole("button",{name:"Stop test",exact:true}).click();
+      await page.waitForFunction(()=>!document.querySelector("#source").disabled);
+      assert.match(await page.locator("#historyRows .history-open").textContent(),/QLab B .* ← QNAP TS-431X2/);
+      assert.match(await page.locator("#chartLegend").textContent(),/receiver/);
       assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
-      await page.screenshot({path:resolve(process.env.WATCH_ME_BROWSER_PROOF_DIR,"real-speed-test-"+width+".png"),fullPage:true});
+      await page.screenshot({path:resolve(process.env.WATCH_ME_BROWSER_PROOF_DIR,"qlab-speed-test-"+width+".png"),fullPage:true});
+      await source.selectOption("local");
+      assert.equal(await page.locator("#target").inputValue(),"192.168.1.17");
+      assert.equal(await page.locator("#port").inputValue(),"5202");
+      assert.match(await page.locator("#resultHosts").textContent(),/QLab B .* ← QNAP TS-431X2/);
+      assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+      if(process.env.WATCH_ME_BROWSER_PROOF_DIR) {
+        await page.screenshot({path:resolve(process.env.WATCH_ME_BROWSER_PROOF_DIR,"real-speed-test-"+width+".png"),fullPage:true});
+      }
       assert.deepEqual(errors,[]);await page.close();
     }
   }finally{await browser.close();}

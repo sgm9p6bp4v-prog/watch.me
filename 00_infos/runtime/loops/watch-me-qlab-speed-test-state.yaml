@@ -1,0 +1,30 @@
+sprint: watch-me-qlab-speed-test
+status: awaiting_user_input
+objective: Run an explicit speed test between QLab B and the QNAP from watch.me.
+branch: codex/seed-endpoint-layout
+previous_sprint: watch-me-real-network-test
+scope:
+  - QLab B 192.168.0.8 as the only remote client
+  - QNAP 192.168.0.241 port 5201 as its only server
+  - Dedicated restricted SSH key approved by the user on 2026-11-11
+  - No new listener on the watch.me Mac, no QNAP changes, no automatic traffic
+decisions:
+  - Pin the QLab B host key obtained from its console.
+  - Use a passphrase-protected client key via the local macOS SSH agent.
+  - Keep local-origin behavior and existing results; no database migration.
+  - Treat SSH readiness and measured throughput as distinct.
+infrastructure_note: External fleet sprint files are unavailable on this host; use scoped local state and disjoint runner and UI workers.
+checks:
+  python: 713 passed, including the runner with fake executables and existing iperf3 loopback checks
+  javascript: 111 passed, including Chrome at 1280 and 310 pixels with intercepted responses
+  screenshots: /private/tmp/watch-me-qlab-speed-proof
+  isolated_http: Health, capabilities, remote path and preview returned 200; temporary SQLite and no poller; no LAN tests
+  storage: No schema changes; configuration files ignored by Git; no private keys generated or stored by watch.me
+  live_readiness: Existing localhost port 5173 did not respond; no detached production launch attempted
+  setup: 00_infos/runbooks/qlab-b-speed-test.md
+next_actions:
+  - Obtain the selected QLab B account name and installed iperf3 path from its console.
+  - Provision the dedicated agent-backed identity, host pin and forced command using the runbook.
+  - Launch watch.me from normal macOS Terminal and validate a user-started one-second 1-Mbit/s test.
+pending_input:
+  - The QLab B SSH profile is not installed; live authentication and QLab B to QNAP throughput have not been verified.
