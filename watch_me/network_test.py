@@ -238,13 +238,15 @@ async def _read_limited(reader, cap: int) -> bytes:
 
 
 class NetworkTestService:
-    def __init__(self, engine: Engine, *, binary_path=None, allow_loopback: bool = False, qlab_ssh_dir: Path | None = None):
+    def __init__(self, engine: Engine, *, binary_path=None, allow_loopback: bool = False,
+                 qlab_ssh_dir: Path | None = None, prepare_route_sampler=None):
         self.engine = engine
         self.binary_path = str(binary_path) if binary_path is not None else (
             shutil.which("iperf3") or ("/opt/homebrew/bin/iperf3" if Path("/opt/homebrew/bin/iperf3").is_file() else None)
         )
         self.allow_loopback = allow_loopback
         self.qlab_ssh_dir = qlab_ssh_dir
+        self.prepare_route_sampler = prepare_route_sampler
         self._lock = asyncio.Lock()
         self._probe_lock = asyncio.Lock()
         self._started = False
@@ -390,7 +392,8 @@ class NetworkTestService:
         try:
             with self.engine.connect() as connection:
                 compact = func.json_remove(network_test_runs.c.payload, "$.raw", "$.samples",
-                                           "$.directions.send.samples", "$.directions.receive.samples", type_=JSON)
+                                           "$.directions.send.samples", "$.directions.receive.samples",
+                                           "$.route_evidence.graph", type_=JSON)
                 rows = connection.execute(select(compact).order_by(
                     network_test_runs.c.created_at.desc(), network_test_runs.c.id.desc(),
                 ).limit(limit)).scalars().all()
@@ -401,6 +404,8 @@ class NetworkTestService:
             if self._record and payload["id"] == self._record["id"]:
                 record = {key: deepcopy(value) for key, value in self._record.items() if key not in ("raw", "samples", "directions")}
                 record["directions"] = {name: dict(summary=deepcopy(value["summary"])) for name, value in self._record["directions"].items()}
+                if "route_evidence" in record:
+                    record["route_evidence"].pop("graph", None)
             else:
                 record = deepcopy(payload)
             results.append(record)
@@ -588,17 +593,49 @@ class NetworkTestService:
         else:
             args = [*ssh_args, "watch-me-iperf-v1", request["protocol"], request["direction"],
                     str(request["duration"]), str(request["rate_mbps"])]
-        if self._cancel_event.is_set():
-            return
-        record.update(status="running", started_at=_now())
-        self._save(record)
-        self._process = await _spawn(*args, keep_stdin=ssh_args is not None)
+        sampler = None
+        collecting = False
+        if ssh_args is None and self.prepare_route_sampler:
+            from .network_route_sampling import evidence_unavailable
+
+        try:
+            if ssh_args is None and self.prepare_route_sampler:
+                record["route_evidence"] = dict(status="collecting", reason="Sampling SNMP port counters")
+                try:
+                    async with asyncio.timeout(4.0):
+                        sampler = await self.prepare_route_sampler(record["source"], request["target"])
+                        collecting = await sampler.begin()
+                    if not collecting:
+                        record["route_evidence"] = evidence_unavailable(
+                            "No usable SNMP baseline for the known path or attachment.", sampler.graph)
+                except Exception:
+                    record["route_evidence"] = evidence_unavailable("SNMP baseline collection unavailable.")
+            if self._cancel_event.is_set():
+                return
+            record.update(status="running", started_at=_now())
+            self._save(record)
+            await self._execute_client(record, args, ssh_args is not None)
+            if collecting:
+                try:
+                    async with asyncio.timeout(3.5):
+                        record["route_evidence"] = await sampler.finish(record)
+                except Exception:
+                    record["route_evidence"] = evidence_unavailable("SNMP comparison unavailable.", sampler.graph)
+        finally:
+            if sampler:
+                await sampler.close()
+            if record.get("route_evidence", {}).get("status") == "collecting":
+                record["route_evidence"] = evidence_unavailable("Test ended before SNMP comparison completed.")
+
+    async def _execute_client(self, record: dict, args: list, remote: bool) -> None:
+        request = record["request"]
+        self._process = await _spawn(*args, keep_stdin=remote)
         tasks = [asyncio.create_task(self._stdout(record)), asyncio.create_task(_read_limited(self._process.stderr, STDERR_CAP))]
         try:
             end, stderr = await asyncio.gather(*tasks)
             returncode = await self._process.wait()
             if returncode != 0:
-                code = "qlab_ssh_error" if ssh_args is not None and returncode == 255 else "iperf_error"
+                code = "qlab_ssh_error" if remote and returncode == 255 else "iperf_error"
                 raise NetworkTestError(502, f"{code}: exit {returncode}: " + stderr.decode("utf-8", "replace")[:1000])
             if end is None:
                 raise NetworkTestError(502, "unsupported_output: missing iperf summary")

@@ -109,16 +109,29 @@
     .line-chart circle { fill: var(--cream); }
     .chart[data-chart="line"] .pill-grid { display: none; }
     .chart[data-chart="line"] .line-chart { display: block; }
-    .network-path { display: none; margin-top: 16px; }
+    .network-path { display: none; margin-top: 16px; --path-coherent: #227144; --path-partial: #997000; --path-ambiguous: #b33139; }
     .chart[data-chart="map"] .network-path { display: block; }
     .chart[data-chart="map"] .plot-area, .chart[data-chart="map"] .x-axis { display: none; }
+    .path-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px; margin-bottom: 8px; }
+    .path-header strong { font-size: 12px; font-weight: 600; }
+    .path-scope { font-size: 11px; line-height: 1.5; color: #c5bca9; margin: 0 0 8px; overflow-wrap: anywhere; }
     .path-canvas { position: relative; height: 340px; overflow: hidden; border-radius: 4px; background: #f9faee; }
+    .path-empty { position: absolute; inset: 0; display: grid; place-items: center; margin: 0; padding: 16px; color: #47524a; font-size: 12px; text-align: center; pointer-events: none; }
+    .path-empty[hidden], .path-tools[hidden] { display: none; }
     .path-canvas svg { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
     .path-canvas svg:active { cursor: grabbing; }
     .path-tools { position: absolute; left: 10px; top: 10px; z-index: 1; display: flex; gap: 4px; }
     .path-tools button { width: 30px; height: 30px; border: 1px solid #cbd2c8; border-radius: 4px; background: #fff; color: #181919; display: grid; place-items: center; padding: 0; }
     .path-tools .icon { width: 16px; height: 16px; }
     .path-evidence { color: #c5bca9; font-size: 11px; line-height: 1.5; margin: 10px 0 0; overflow-wrap: anywhere; }
+    .path-legend { display: flex; flex-wrap: wrap; gap: 5px 14px; margin: 8px 0 0; padding: 0; list-style: none; color: #e1d8c8; font-size: 11px; line-height: 1.5; }
+    .path-legend li { display: inline-flex; align-items: center; gap: 6px; }
+    .path-legend li::before { content: ""; width: 14px; height: 3px; background: var(--swatch); }
+    .path-legend [data-kind="coherent"] { --swatch: #6fcd91; }
+    .path-legend [data-kind="partial"] { --swatch: #e8bc4c; }
+    .path-legend [data-kind="ambiguous"] { --swatch: #f58085; }
+    .path-legend [data-kind="inferred"] { --swatch: #6dc6ce; }
+    .path-legend [data-kind="unsupported"]::before { height: 0; border-top: 2px dashed currentColor; }
     .test-error { color: #9a302e; margin: 12px 0 0; font-size: 12px; overflow-wrap: anywhere; }
     .test-status-note { color: var(--muted); font-size: 11px; margin: 8px 0 0; }
     .status[data-state="failed"], .status[data-state="interrupted"] { color: #9a302e; border-color: #dfb9b5; background: #f8e8e5; }
@@ -221,15 +234,31 @@
           </div>
           <div class="x-axis" aria-hidden="true"><span>0 s</span><span id="axisQuarter">2.5 s</span><span id="axisHalf">5 s</span><span id="axisThreeQuarter">7.5 s</span><span id="axisEnd">10 s</span></div>
           <div class="network-path">
+            <div class="path-header">
+              <strong>Network path</strong>
+              <div class="chart-tabs" role="group" aria-label="Map scope">
+                <button id="pathResultScope" type="button" aria-pressed="false" disabled>Test result</button>
+                <button id="pathSelectionScope" type="button" aria-pressed="true">Current selection</button>
+              </div>
+            </div>
+            <p class="path-scope" id="pathScopeLabel">Current selection</p>
             <div class="path-canvas">
-              <div class="path-tools" aria-label="Path map controls">
+              <div class="path-tools" id="pathTools" role="group" aria-label="Path map controls" hidden>
                 <button id="pathZoomIn" type="button" aria-label="Zoom in path map" title="Zoom in">+</button>
                 <button id="pathZoomOut" type="button" aria-label="Zoom out path map" title="Zoom out">-</button>
                 <button id="pathFit" type="button" aria-label="Fit network map" title="Fit network map"><i data-icon="Maximize"></i></button>
               </div>
-              <svg id="pathMap" role="img" aria-label="Current network topology" tabindex="0" viewBox="0 0 1000 500"></svg>
+              <svg id="pathMap" role="img" aria-labelledby="pathScopeLabel" aria-describedby="pathEvidence pathLegend" tabindex="-1" viewBox="0 0 1000 500"></svg>
+              <p class="path-empty" id="pathEmpty">No topology snapshot</p>
             </div>
             <p class="path-evidence" id="pathEvidence" role="status">Topology not loaded</p>
+            <ul class="path-legend" id="pathLegend" aria-label="Route legend">
+              <li data-kind="coherent">SNMP coherent</li>
+              <li data-kind="partial">SNMP partial</li>
+              <li data-kind="ambiguous">SNMP ambiguous</li>
+              <li data-kind="inferred">Topology estimate</li>
+              <li data-kind="unsupported">Dashed: unconfirmed</li>
+            </ul>
           </div>
           <div class="chart-footer"><span id="chartSource">No test selected</span><span id="sampleInfo">0 intervals</span></div>
           <output class="plot-tooltip" id="plotTooltip" hidden></output>

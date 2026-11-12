@@ -1,0 +1,25 @@
+sprint: watch-me-snmp-speed-route
+status: awaiting_user_input
+objective: Correlate local speed tests with switch-port counters and show saved route evidence.
+branch: codex/seed-endpoint-layout
+previous_sprint: watch-me-qlab-speed-test
+scope:
+  - Existing local-origin test flow, with Mac watch.me to QLab B as the LAN acceptance pair.
+  - Temporary read-only exact SNMP port samples, no independent scans or switch changes.
+  - Green coherent, yellow partial, red ambiguous; neutral when evidence is unavailable.
+  - Preserve optional SSH flow but defer deployment on QLab B.
+decisions:
+  - Require port-counter and topology agreement; never claim packet-level tracing.
+  - Preserve historic evidence as a separate snapshot without changing layouts or schema.
+  - Never assume the missing Mac attachment or match QLab B by name.
+infrastructure_note: External fleet sprint files are unavailable; local state tracks disjoint classifier and UI work plus integration.
+checks:
+  python: 777 passed, including the SNMP classifier, exact counter OIDs and persisted test evidence
+  javascript: 115 passed, including Chrome at 1280 and 310 pixels with intercepted measurements
+  isolated_http: Health, preview, topology estimate and history returned 200; temporary database and no poller
+  live_snmp: Rack201 at 192.168.100.103 returned Counter64 and discontinuity for ifIndex 172
+  live_limits: Local port 5173 did not respond; saved Rack201 and QLab B Daten were down; no LAN iperf run started
+  screenshots: /private/tmp/watch-me-snmp-route-proof
+next_actions:
+  - Start watch.me from normal macOS Terminal and wait for fresh Rack201 topology.
+  - Run a short user-started local-origin acceptance test towards 192.168.0.8.

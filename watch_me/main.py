@@ -26,7 +26,8 @@ from .state import WatchMeState
 from .storage import default_database_url
 from .persistence_merge import ConcurrentStateError
 from .network_test import QLAB_B_SOURCE, NetworkTestError, NetworkTestService, TestRequest
-from .network_path import build_network_path, get_local_source
+from .network_path import build_network_path, get_cached_neighbor_mac, get_local_source
+from .network_route_sampling import make_route_sampler
 
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -131,13 +132,20 @@ def load_persisted_seed_configs() -> int:
     return len(load_seed_configs(state, seed_configs))
 
 
+async def prepare_route_sampler(source: dict, target: str):
+    neighbor = await get_cached_neighbor_mac(target, source.get("interface"))
+    state.reload()
+    return make_route_sampler(state.devices, state.links, load_seed_configs(state), source, target, neighbor)
+
+
 @app.on_event("startup")
 async def startup() -> None:
     global network_test_service
     state.reload()
     load_persisted_seed_configs()
     if state.store is not None:
-        candidate = NetworkTestService(state.store.engine, qlab_ssh_dir=ROOT_DIR / "data" / "network-test-ssh")
+        candidate = NetworkTestService(state.store.engine, qlab_ssh_dir=ROOT_DIR / "data" / "network-test-ssh",
+                                       prepare_route_sampler=prepare_route_sampler)
         try:
             await candidate.start()
         except Exception:
@@ -251,9 +259,10 @@ async def network_test_path(target: str, response: Response, origin: Literal["lo
         detail = "QLab B tests are limited to the configured QNAP" if origin == "qlab-b" else "Enter a private unicast IPv4 destination"
         raise HTTPException(status_code=422, detail=detail) from None
     source = dict(QLAB_B_SOURCE) if origin == "qlab-b" else await get_local_source(validated.target)
+    neighbor = await get_cached_neighbor_mac(validated.target, source.get("interface")) if origin == "local" else None
     state.reload()
     return {
-        **build_network_path(state.devices, state.links, source, validated.target),
+        **build_network_path(state.devices, state.links, source, validated.target, target_mac=neighbor),
         "source": source,
     }
 

@@ -17,6 +17,14 @@ const remoteGraph={...graph,source:{name:qlab.name,ip:qlab.ip},source_node_id:"q
   nodes:[...graph.nodes,{id:"qnap",name:qnap.name,ip:qnap.ip,x:480,y:240}],
   links:[...graph.links,{id:"c",from_device_id:"switch",to_device_id:"qnap",status:"confirmed",confidence:90}]};
 const pathURL="/api/network-tests/path?target="+qnap.ip+"&origin=qlab-b";
+const savedGraph={...graph,nodes:graph.nodes.map(node=>({...node,x:node.x+1000})),links:[
+  ...graph.links,{id:"outside",from_device_id:"mac",to_device_id:"qlab",status:"confirmed",confidence:90}
+]};
+function evidence(status,overrides={}) {
+  const coherent=status==="coherent";
+  return {status,reason:"Recorded port deltas",graph:savedGraph,link_ids:["a","b"],supported_link_ids:coherent?["a","b"]:["a"],
+    ports_sampled:4,ports_supported:coherent?4:2,...overrides};
+}
 function run(status="queued") {
   return {id:"test-1",status,created_at:"2026-11-09T12:00:00Z",started_at:"2026-11-09T12:00:01Z",request:{target:"192.168.0.8",port:5201,protocol:"TCP",direction:"send",duration:10,rate_mbps:50},source:{ip:"192.168.0.242"},samples:[],summary:{},error:"",directions:{send:{samples:[],summary:{}},receive:{samples:[],summary:{}}}};
 }
@@ -169,8 +177,76 @@ test("path graph retains real coordinates and explicitly warns that it is inferr
   const h=harness();await h.flush();
   assert.equal(h.read("pathData.status"),"inferred");
   assert.match(h.get("pathEvidence").textContent,/not a packet trace/);
+  assert.match(h.get("pathScopeLabel").textContent,/Current selection/);
   assert.match(h.get("targetAttachment").textContent,/Mac watch.me → Rack201 → QLab B/);
   assert.equal(h.get("pathMap").children.filter(e=>e.attributes.stroke==="#218a94").length,2);
+});
+
+test("recorded route verdict controls the color, with unsupported highlighted links dashed",async()=>{
+  for(const status of ["coherent","partial","ambiguous"]) {
+    const result={...run("succeeded"),route_evidence:evidence(status)};
+    const h=harness({config:{runs:[result]},initialRun:result});await h.flush();
+    const [supported,unconfirmed,other]=h.get("pathMap").children;
+    assert.equal(supported.getAttribute("x1"),"1090");
+    assert.equal(supported.getAttribute("stroke"),"var(--path-"+status+")");
+    assert.equal(unconfirmed.getAttribute("stroke"),"var(--path-"+status+")");
+    assert.equal(other.getAttribute("stroke"),"#b9bfba");
+    assert.equal(supported.getAttribute("stroke-dasharray"),null);
+    assert.equal(unconfirmed.getAttribute("stroke-dasharray"),status==="coherent"?null:"5 4");
+    assert.match(supported.children[0].textContent,/Supported by SNMP/);
+    assert.match(h.get("pathEvidence").textContent,new RegExp("SNMP: "+status));
+    assert.match(h.get("pathEvidence").textContent,/[24] of 4 sampled ports/);
+    assert.equal(h.get("pathResultScope").getAttribute("aria-pressed"),"true");
+    assert.equal(h.requests.some(r=>r.method==="POST"),false);
+  }
+});
+
+test("form edits and late topology responses do not replace the saved graph or verdict",async()=>{
+  const result={...run("succeeded"),route_evidence:evidence("partial")};
+  const h=harness({config:{...remoteConfig,runs:[result]},initialRun:result});await h.flush();
+  h.chooseOrigin("qlab-b");await h.context.refreshPath();
+  const map=h.get("pathMap");
+  assert.equal(map.children[0].getAttribute("x1"),"1090");
+  assert.match(h.get("pathScopeLabel").textContent,/Recorded test: Mac watch.me .*192\.168\.0\.8/);
+  assert.match(h.get("pathEvidence").textContent,/SNMP: partial/);
+  h.get("pathSelectionScope").click();
+  assert.match(h.get("pathScopeLabel").textContent,/Current selection/);
+  assert.equal(map.children.filter(edge=>edge.getAttribute("stroke")==="#218a94").length,2);
+  assert.equal(map.children.filter(edge=>edge.getAttribute("data-route-link")).length,0);
+  h.get("pathResultScope").click();
+  assert.equal(map.children[0].getAttribute("stroke"),"var(--path-partial)");
+  const previous={...run("succeeded"),id:"other-run",route_evidence:evidence("ambiguous",{graph:remoteGraph,link_ids:["c"]})};
+  h.setRun(previous);await h.context.selectRun(previous.id);
+  const painted=map.children.filter(edge=>edge.getAttribute("data-route-link"));
+  assert.deepEqual(painted.map(edge=>edge.getAttribute("data-route-link")),["c"]);
+  assert.equal(painted[0].getAttribute("stroke"),"var(--path-ambiguous)");
+  assert.equal(h.get("target").value,qnap.name);
+});
+
+test("missing, legacy and unavailable evidence never borrows a measured route",async()=>{
+  for(const recorded of [undefined,evidence("collecting"),evidence("unavailable"),evidence("unavailable",{graph:null}),evidence("coherent",{graph:null})]) {
+    const result={...run("succeeded"),route_evidence:recorded};
+    const h=harness({config:{runs:[result]},initialRun:result});await h.flush();
+    h.get("pathResultScope").click();
+    assert.equal(h.get("pathMap").children.some(edge=>edge.getAttribute("data-route-link")||edge.getAttribute("stroke")==="#218a94"),false);
+    assert.equal(h.get("pathEmpty").hidden,Boolean(recorded?.graph));
+    if(!recorded?.graph)assert.equal(h.get("pathMap").children.length,0);
+    if(!recorded)assert.match(h.get("pathEvidence").textContent,/No SNMP evidence recorded/);
+    if(recorded?.status==="unavailable")assert.match(h.get("pathEvidence").textContent,/SNMP evidence unavailable/);
+  }
+});
+
+test("live updates replace collecting with the verdict and preserve the user's map scope",async()=>{
+  const h=harness();await h.flush();await h.context.submitTest({preventDefault(){}});
+  h.setRun({...run("running"),route_evidence:evidence("collecting")});await h.context.pollActive();
+  assert.match(h.get("pathEvidence").textContent,/collecting evidence/);
+  assert.equal(h.get("pathMap").children.filter(edge=>edge.getAttribute("data-route-link")).length,0);
+  h.get("pathSelectionScope").click();
+  h.setRun({...run("succeeded"),route_evidence:evidence("coherent")});await h.context.pollActive();
+  assert.equal(h.get("pathSelectionScope").getAttribute("aria-pressed"),"true");
+  h.get("pathResultScope").click();
+  assert.match(h.get("pathEvidence").textContent,/SNMP: coherent/);
+  assert.equal(h.get("pathMap").children.filter(edge=>edge.getAttribute("stroke")==="var(--path-coherent)").length,2);
 });
 test("closing the page requests cancellation of an active real test",async()=>{
   const h=harness();await h.flush();await h.context.submitTest({preventDefault(){}});
@@ -386,7 +462,11 @@ test("browser verifies both origins, map copy and narrow view using intercepted 
           }
           return route.fulfill({json:record});
         }
-        if(url.pathname.endsWith("/cancel")){record={...record,status:"cancelled"};return route.fulfill({json:record});}
+        if(url.pathname.endsWith("/cancel")){
+          record={...record,status:"cancelled"};
+          if(writes.length===1)record.route_evidence=evidence("partial");
+          return route.fulfill({json:record});
+        }
         if(url.pathname==="/api/network-tests")return route.fulfill({json:{runs:record?[record]:[]}});
         if(url.pathname==="/api/network-tests/test-1")return route.fulfill({json:record});
         return route.fulfill({status:404});
@@ -411,6 +491,30 @@ test("browser verifies both origins, map copy and narrow view using intercepted 
       await page.getByRole("button",{name:"Stop test",exact:true}).click();
       await page.waitForFunction(()=>document.querySelector("#resultStatus").textContent==="Stopped");
       assert.equal(await page.locator("#historyRows .history-open").isDisabled(),false);
+      const recordedLine=page.locator("#pathMap line[data-route-link='a']");
+      assert.equal(await recordedLine.evaluate(line=>getComputedStyle(line).stroke),"rgb(153, 112, 0)");
+      assert.match(await page.getByRole("img",{name:/Recorded test/}).getAttribute("aria-describedby"),/pathEvidence/);
+      assert.match(await page.locator("#pathEvidence").textContent(),/SNMP: partial/);
+      if(process.env.WATCH_ME_BROWSER_PROOF_DIR)
+        await page.locator(".network-path").screenshot({path:resolve(process.env.WATCH_ME_BROWSER_PROOF_DIR,"snmp-partial-"+width+".png")});
+      await page.locator("#target").fill("192.168.1.17");
+      await page.waitForFunction(()=>document.querySelector("#routeTargetMeta").textContent.startsWith("192.168.1.17"));
+      assert.equal(await recordedLine.getAttribute("x1"),"1090");
+      await page.getByRole("button",{name:"Current selection",exact:true}).click();
+      assert.equal(await recordedLine.count(),0);
+      await page.locator("#historyRows .history-open").click();
+      await recordedLine.waitFor({state:"attached"});
+      assert.match(await page.locator("#pathEvidence").textContent(),/SNMP: partial/);
+      for(const [status,stroke] of [["ambiguous","rgb(179, 49, 57)"],["coherent","rgb(34, 113, 68)"]]) {
+        record={...record,route_evidence:evidence(status)};
+        await page.locator("#historyRows .history-open").click();
+        await page.waitForFunction(status=>document.querySelector("#pathEvidence").textContent.includes("SNMP: "+status),status);
+        assert.equal(await recordedLine.evaluate(line=>getComputedStyle(line).stroke),stroke);
+        if(process.env.WATCH_ME_BROWSER_PROOF_DIR)
+          await page.locator(".network-path").screenshot({path:resolve(process.env.WATCH_ME_BROWSER_PROOF_DIR,"snmp-"+status+"-"+width+".png")});
+      }
+      assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+      await page.locator("#target").fill("192.168.0.8");
       await page.getByRole("radio",{name:"Both",exact:true}).check();
       await page.getByRole("button",{name:"Start test",exact:true}).click();
       await page.getByRole("button",{name:"Receive",exact:true}).click();
@@ -441,7 +545,9 @@ test("browser verifies both origins, map copy and narrow view using intercepted 
       assert.match(await page.locator("#historyRows .history-open").textContent(),/QLab B .* ← QNAP TS-431X2/);
       assert.match(await page.locator("#chartLegend").textContent(),/receiver/);
       assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
-      await page.screenshot({path:resolve(process.env.WATCH_ME_BROWSER_PROOF_DIR,"qlab-speed-test-"+width+".png"),fullPage:true});
+      if(process.env.WATCH_ME_BROWSER_PROOF_DIR) {
+        await page.screenshot({path:resolve(process.env.WATCH_ME_BROWSER_PROOF_DIR,"qlab-speed-test-"+width+".png"),fullPage:true});
+      }
       await source.selectOption("local");
       assert.equal(await page.locator("#target").inputValue(),"192.168.1.17");
       assert.equal(await page.locator("#port").inputValue(),"5202");

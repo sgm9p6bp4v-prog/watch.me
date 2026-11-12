@@ -63,7 +63,10 @@ def test_valid_path_is_a_sanitized_copy_of_saved_topology(topology):
     assert result["path_node_ids"] == ["mac", "switch", "target"]
     assert result["path_link_ids"] == ["mac-switch", "switch-target"]
     assert result["status"] == "inferred" and result["alternatives"] == 0
-    assert set(result) == {"nodes", "links", "source_node_id", "target_node_id", "path_node_ids", "path_link_ids", "status", "reason", "warnings", "alternatives"}
+    assert set(result) == {"nodes", "links", "source_node_id", "target_node_id", "path_node_ids", "path_link_ids", "status", "reason", "warnings", "alternatives", "candidates", "search_limited"}
+    assert result["candidates"] == [
+        {"node_ids": result["path_node_ids"], "link_ids": result["path_link_ids"], "complete": True},
+    ]
     assert all(set(node) == {"id", "name", "ip", "device_type", "status", "x", "y", "mac"} for node in result["nodes"])
     assert all(set(edge) == {"id", "from_device_id", "to_device_id", "status", "confidence", "directness", "stale", "evidence", "source"} for edge in result["links"])
     mac = next(node for node in result["nodes"] if node["id"] == "mac")

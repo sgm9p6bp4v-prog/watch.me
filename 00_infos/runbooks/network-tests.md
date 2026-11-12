@@ -35,7 +35,18 @@ The standard launch script bounds Uvicorn's request/WebSocket shutdown wait to 1
 
 ## Map Evidence
 
-Map is a read-only copy of discovered device positions and links. It highlights a bounded, deterministic topology candidate between exact IP/MAC matches. It does not animate fictitious packets or claim to trace switching behavior.
+**Current selection** shows a read-only topology estimate. **Test result** shows the topology region and SNMP evidence saved with that run, even if the form selection or layout subsequently changes.
+
+For local-origin tests, watch.me looks for exact endpoint IP/MAC matches. If the destination has no IP in inventory, an existing interface-scoped IPv4 neighbor cache entry can match its MAC; no probe is sent to populate the cache. When just one endpoint is known, only its known active switch attachments can be evaluated, never a complete path.
+
+The collector reads only the candidate interfaces, with at most four configured switches and 24 ports. It uses read-only SNMP GETs for 64-bit RX/TX octets, counter discontinuity and uptime before, during and after the test. Background and test windows are separate. The received bytes reported by iperf3 are compared against the expected direction on each port. Missing, reset, noisy or misaligned samples cannot prove a path. Unreachable switches do not stop the throughput measurement. Opening the map does not start SNMP collection.
+
+- **Green, coherent:** one end-to-end candidate is supported on all required ports, including both sides of trunks, and measured alternatives are contradicted.
+- **Yellow, partial:** the topology or the measured port coverage is incomplete.
+- **Red, ambiguous:** several candidates remain plausible, or the readings contradict every candidate. In the latter case no route is drawn as plausible.
+- **Neutral:** usable measurements or a recorded graph are unavailable. Dashed segments in colored routes are not supported by the comparison.
+
+Very short or low-rate tests may only produce partial evidence, especially when background traffic is high or the device refreshes counters slowly. This is aggregate traffic correlation, not a packet trace.
 
 LLDP/FDB observations do not prove per-packet forwarding. VLAN membership, STP forwarding, LAG member selection and routed next hops may change the real route. Stale/down/management-only edges and endpoint transit are excluded. Multiple candidate paths, weak observations and missing identities are displayed explicitly. No match means no guessed attachment.
 

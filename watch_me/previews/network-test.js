@@ -80,6 +80,7 @@ let hostCatalog=[], history=[], contextGeneration=0, contextTimer=null, resultGe
 let selectedTarget=null, operationGeneration=0, displayDirection="send";
 let originId="local", pathSource=null;
 let pathData=null, pathView=null, pathDrag=null;
+let pathMessage="Topology not loaded", pathScope=null, pathRunId=null, pathViewKey=null, pathRenderedGraph=null;
 let cols=32, cells=[];
 const rows=8;
 const directions={send:"send",receive:"receive",both:"bidirectional"};
@@ -87,6 +88,13 @@ const origins=new Map([["local",{id:"local",name:"Mac watch.me",available:false}
 const drafts=new Map();
 const rateLimit=direction=>direction==="both"?100:200;
 const routeArrow=direction=>direction==="receive"?"←":direction==="both"?"↔":"→";
+const routeColors=new Map([
+  ["coherent","var(--path-coherent)"],["partial","var(--path-partial)"],["ambiguous","var(--path-ambiguous)"]
+]);
+const evidenceLabels=new Map([
+  ["coherent","SNMP: coherent"],["partial","SNMP: partial"],["ambiguous","SNMP: ambiguous"],
+  ["collecting","SNMP: collecting evidence"],["unavailable","SNMP evidence unavailable"]
+]);
 
 function showError(message="") {
   $("testError").textContent=message;
@@ -194,25 +202,26 @@ function restoreActiveRun(run) {
 function requestPathSoon() {
   clearTimeout(contextTimer);
   contextGeneration++;
-  pathSource=null; pathData=null; pathView=null; pathDrag=null; renderPath();updateControls();
+  pathSource=null; pathData=null; pathMessage="Reading current topology";renderPath();updateControls();
   contextTimer=setTimeout(()=>refreshPath(),300);
 }
 async function refreshPath() {
   clearTimeout(contextTimer);
   const picked=selection(), generation=++contextGeneration;
-  if(!picked.host?.ip) { $("pathEvidence").textContent="Destination IPv4 address is unknown"; return; }
-  $("pathEvidence").textContent="Reading current topology";
+  if(!picked.host?.ip) {
+    pathData=null;pathSource=null;pathMessage="Destination IPv4 address is unknown";renderPath();updateControls();return;
+  }
+  pathMessage="Reading current topology";renderPath();
   try {
     const remote=picked.origin.id==="qlab-b";
     const query="target="+encodeURIComponent(picked.host.ip)+(remote?"&origin=qlab-b":"");
     const data=await api("/api/network-tests/path?"+query);
     if(generation!==contextGeneration) return;
     if(remote&&(!picked.origin.ip||data.source?.ip!==picked.origin.ip))throw new Error("Topology for QLab B is unavailable");
-    pathData=data; pathView=null; pathSource=data.source; renderPath();updateControls();
+    pathData=data; pathSource=data.source;renderPath();updateControls();
   } catch(error) {
     if(generation!==contextGeneration) return;
-    pathData=null; pathView=null; pathSource=null; renderPath();updateControls();
-    $("pathEvidence").textContent=error.message;
+    pathData=null; pathSource=null; pathMessage=error.message;renderPath();updateControls();
   }
 }
 function bindTargetPicker() {
@@ -359,6 +368,7 @@ function renderResult() {
   $("footerMeta").textContent=request ? "Configured target: "+request.rate_mbps+" Mbit/s / direction" : "Ready to collect real measurements";
   if(currentRun?.error)showError(currentRun.error);
   drawChart();
+  renderPath();
 }
 function renderHistory() {
   $("historyCount").textContent=history.length+" tests";
@@ -394,7 +404,7 @@ async function selectRun(id) {
   try {
     const run=await api("/api/network-tests/"+encodeURIComponent(id));
     if(generation!==resultGeneration||activeTestId||pending)return;
-    currentRun=run;displayDirection="send";showError();renderResult();
+    currentRun=run;pathScope=null;displayDirection="send";showError();renderResult();
   }catch(error){if(generation===resultGeneration&&!activeTestId&&!pending)showError(error.message);}
 }
 function schedulePoll() {
@@ -461,11 +471,22 @@ async function submitTest(event) {
 function setMapView(view) {
   pathView=view;$("pathMap").setAttribute("viewBox",[view.x,view.y,view.width,view.height].join(" "));
 }
+function mapLayer() {
+  const result=Boolean(currentRun&&(pathScope ? pathScope==="result" : currentRun.route_evidence));
+  const evidence=result ? currentRun.route_evidence : null;
+  const graph=result ? evidence?.graph : pathData;
+  const nodes=Array.isArray(graph?.nodes)?graph.nodes:[];
+  const edges=Array.isArray(graph?.links)?graph.links:[];
+  const color=result ? routeColors.get(evidence?.status) : "#218a94";
+  const pathIds=new Set(color ? (result ? evidence.link_ids : graph?.path_link_ids)||[] : []);
+  const nodeIds=new Set(result ? edges.filter(edge=>pathIds.has(edge.id)).flatMap(edge=>[edge.from_device_id,edge.to_device_id]) : graph?.path_node_ids||[]);
+  return {result,evidence,graph,nodes,edges,color,pathIds,nodeIds};
+}
 function fitPath(all=false) {
-  const nodes=pathData?.nodes||[];
+  const {nodes,nodeIds}=mapLayer();
   if(!nodes.length)return;
-  const ids=new Set(pathData.path_node_ids||[]);
-  const selected=!all&&ids.size>1?nodes.filter(node=>ids.has(node.id)):nodes;
+  const routeNodes=!all&&nodeIds.size>1?nodes.filter(node=>nodeIds.has(node.id)):[];
+  const selected=routeNodes.length?routeNodes:nodes;
   const minX=Math.min(...selected.map(node=>node.x)), minY=Math.min(...selected.map(node=>node.y));
   const maxX=Math.max(...selected.map(node=>node.x+180)),maxY=Math.max(...selected.map(node=>node.y+66));
   let width=Math.max(300,maxX-minX+120),height=Math.max(200,maxY-minY+120);
@@ -479,29 +500,64 @@ function zoomPath(factor,point) {
   const center=point||{x:pathView.x+pathView.width/2,y:pathView.y+pathView.height/2};
   setMapView({x:center.x+(pathView.x-center.x)*scale,y:center.y+(pathView.y-center.y)*scale,width,height:pathView.height*scale});
 }
-function renderPath() {
+function renderPathGraph({result,evidence,nodes,edges,color,pathIds,nodeIds}) {
   const svg=$("pathMap");svg.replaceChildren();
-  const nodes=pathData?.nodes||[],byId=new Map(nodes.map(node=>[node.id,node]));
-  const pathIds=new Set(pathData?.path_link_ids||[]),nodeIds=new Set(pathData?.path_node_ids||[]);
-  for(const edge of pathData?.links||[]) {
+  const byId=new Map(nodes.map(node=>[node.id,node]));
+  const supported=new Set(evidence?.supported_link_ids||[]);
+  for(const edge of edges) {
     const from=byId.get(edge.from_device_id),to=byId.get(edge.to_device_id);if(!from||!to)continue;
     const highlighted=pathIds.has(edge.id);
-    const line=svgNode("line",{x1:from.x+90,y1:from.y+33,x2:to.x+90,y2:to.y+33,stroke:highlighted?"#218a94":"#b9bfba","stroke-width":highlighted?3:1.2,"vector-effect":"non-scaling-stroke",opacity:highlighted?1:.55});
-    if(edge.stale||edge.status==="pending"||Number(edge.confidence)<75)line.setAttribute("stroke-dasharray","5 4");
-    const title=svgNode("title",{});title.textContent=edge.evidence||"Topology observation";line.append(title);svg.append(line);
+    const line=svgNode("line",{x1:from.x+90,y1:from.y+33,x2:to.x+90,y2:to.y+33,stroke:highlighted?color:"#b9bfba","stroke-width":highlighted?3:1.2,"vector-effect":"non-scaling-stroke",opacity:highlighted?1:.55});
+    if(highlighted&&result)line.setAttribute("data-route-link",edge.id);
+    const observed=supported.has(edge.id);
+    if(highlighted&&result ? !observed : edge.stale||edge.status==="pending"||Number(edge.confidence)<75)line.setAttribute("stroke-dasharray","5 4");
+    const title=svgNode("title",{});title.textContent=[
+      highlighted&&result ? (observed?"Supported by SNMP counters":"Not confirmed by SNMP counters") : "",
+      edge.evidence||"Topology observation"
+    ].filter(Boolean).join(" · ");
+    line.append(title);svg.append(line);
   }
   for(const node of nodes) {
-    const highlighted=nodeIds.has(node.id),group=svgNode("g",{}),rect=svgNode("rect",{x:node.x,y:node.y,width:180,height:66,rx:4,fill:highlighted?"#e2f0ee":"#f9faee",stroke:highlighted?"#218a94":"#aeb6ac","stroke-width":highlighted?2:1,"vector-effect":"non-scaling-stroke"});
+    const highlighted=!result&&nodeIds.has(node.id),group=svgNode("g",{}),rect=svgNode("rect",{x:node.x,y:node.y,width:180,height:66,rx:4,fill:highlighted?"#e2f0ee":"#f9faee",stroke:highlighted?"#218a94":"#aeb6ac","stroke-width":highlighted?2:1,"vector-effect":"non-scaling-stroke"});
     const title=svgNode("title",{});title.textContent=node.name+" · "+node.ip;group.append(title,rect);
     const name=svgNode("text",{x:node.x+10,y:node.y+24,fill:"#181919","font-size":13,"font-family":"system-ui","font-weight":600});
     name.textContent=node.name.length>22?node.name.slice(0,21)+"…":node.name;
     const ip=svgNode("text",{x:node.x+10,y:node.y+45,fill:"#59645b","font-size":11,"font-family":"monospace"});
     ip.textContent=node.ip||"Unknown IP";group.append(name,ip);svg.append(group);
   }
-  $("pathEvidence").textContent=pathData ? [pathData.status==="inferred"?"Inferred path":pathData.status==="ambiguous"?"Ambiguous path":"Path unknown",pathData.reason,...(pathData.warnings||[])].filter(Boolean).join(" · ") : "Topology not loaded";
-  const target=byId.get(pathData?.target_node_id);
+}
+function renderPath() {
+  const runId=currentRun?.id||null;
+  if(runId!==pathRunId){pathScope=null;pathRunId=runId;}
+  const layer=mapLayer(),{result,evidence,graph,nodes,pathIds}=layer;
+  const viewKey=result ? JSON.stringify([runId,Boolean(nodes.length),...pathIds]) : pathData;
+  if(viewKey!==pathViewKey){pathViewKey=viewKey;pathView=null;pathDrag=null;}
+  const renderedGraph=(result ? evidence : graph)||null;
+  if(renderedGraph!==pathRenderedGraph){pathRenderedGraph=renderedGraph;renderPathGraph(layer);}
+  $("pathResultScope").disabled=!currentRun;
+  $("pathResultScope").setAttribute("aria-pressed",String(result));
+  $("pathSelectionScope").setAttribute("aria-pressed",String(!result));
+  $("pathScopeLabel").textContent=result ? "Recorded test: "+runHosts(currentRun) : "Current selection: topology estimate";
+  $("pathTools").hidden=!nodes.length;
+  $("pathEmpty").hidden=Boolean(nodes.length);
+  $("pathEmpty").textContent=result
+    ? (evidence?.status==="collecting"?"Waiting for a topology snapshot":"No topology snapshot saved for this test")
+    : "No topology snapshot for the current selection";
+  const counts=Number.isInteger(evidence?.ports_sampled)&&Number.isInteger(evidence?.ports_supported)
+    ? evidence.ports_supported+" of "+evidence.ports_sampled+" sampled ports supported the route" : "";
+  const statusText=result ? [
+    evidenceLabels.get(evidence?.status)||"No SNMP evidence recorded", evidence?.reason, counts,
+    nodes.length&&!/not a packet trace/i.test(evidence?.reason||"") ? "Port counters are not a packet trace" : ""
+  ].filter(Boolean).join(" · ") : graph ? [
+    graph.status==="inferred"?"Inferred path":graph.status==="ambiguous"?"Ambiguous topology estimate":"Path unknown",
+    graph.reason,...(graph.warnings||[])
+  ].filter(Boolean).join(" · ") : pathMessage;
+  const status=$("pathEvidence");
+  if(status.textContent!==statusText)status.textContent=statusText;
+  const selectionNodes=new Map((pathData?.nodes||[]).map(node=>[node.id,node]));
+  const target=selectionNodes.get(pathData?.target_node_id);
   $("targetInterface").textContent=target?.mac||"Unknown";
-  $("targetAttachment").textContent=pathData?.path_node_ids?.length ? pathData.path_node_ids.map(id=>byId.get(id)?.name||id).join(" → ") : pathData?.reason||"Unknown";
+  $("targetAttachment").textContent=pathData?.path_node_ids?.length ? pathData.path_node_ids.map(id=>selectionNodes.get(id)?.name||id).join(" → ") : pathData?.reason||"Unknown";
   if(!pathView)fitPath();
 }
 const svg=$("pathMap");
@@ -525,6 +581,10 @@ svg.addEventListener("pointercancel",()=>{pathDrag=null;});
 $("pathZoomIn").addEventListener("click",()=>zoomPath(1/1.3));
 $("pathZoomOut").addEventListener("click",()=>zoomPath(1.3));
 $("pathFit").addEventListener("click",()=>fitPath(true));
+$("pathResultScope").addEventListener("click",()=>{
+  if(currentRun){pathScope="result";renderPath();}
+});
+$("pathSelectionScope").addEventListener("click",()=>{pathScope="selection";renderPath();});
 $("testForm").addEventListener("submit",submitTest);
 $("source").addEventListener("change",()=>{
   if(activeTestId||pending||!capabilities) {$("source").value=originId;return;}
@@ -541,7 +601,7 @@ document.querySelectorAll("[data-chart-mode]").forEach(button=>button.addEventLi
   $("chart").dataset.chart=button.dataset.chartMode;
   document.querySelectorAll("[data-chart-mode]").forEach(item=>item.setAttribute("aria-pressed",String(item===button)));
   $("plotTooltip").hidden=true;
-  if(button.dataset.chartMode==="map"){if(!pathData)refreshPath();else fitPath();}else resizeChart();
+  if(button.dataset.chartMode==="map")fitPath();else resizeChart();
 }));
 document.querySelectorAll("[data-result-direction]").forEach(button=>button.addEventListener("click",()=>{
   displayDirection=button.dataset.resultDirection;renderResult();

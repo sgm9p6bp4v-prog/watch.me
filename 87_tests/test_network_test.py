@@ -285,6 +285,82 @@ def test_remote_cancellation_signals_eof_and_waits_for_ssh_exit():
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("baseline_ready", [True, False])
+def test_route_evidence_is_saved_independently_of_throughput(engine, fakes, baseline_ready):
+    calls = []
+    graph = {"nodes": [{"id": "switch"}], "links": []}
+
+    class Sampler:
+        async def begin(self):
+            assert not fakes["processes"]
+            calls.append("baseline")
+            return baseline_ready
+
+        async def finish(self, record):
+            assert fakes["processes"][0].waited
+            assert record["summary"]["received_bps"] == 7_900_000
+            calls.append("compare")
+            return {"status": "partial", "graph": graph, "link_ids": []}
+
+        async def close(self):
+            calls.append("closed")
+
+    sampler = Sampler()
+    sampler.graph = graph
+
+    async def prepare(source, target):
+        assert source == SOURCE and target == "192.168.0.8"
+        return sampler
+
+    async def scenario():
+        service = NetworkTestService(engine, binary_path="/existing/iperf3", prepare_route_sampler=prepare)
+        await service.start()
+        try:
+            await service.start_test(request(duration=1, rate_mbps=1))
+            run = await done(service)
+            assert run["status"] == "succeeded"
+            evidence = run["route_evidence"]
+            assert evidence["status"] == ("partial" if baseline_ready else "unavailable")
+            assert evidence["graph"] == graph
+            assert "graph" not in service.list_runs()[0]["route_evidence"]
+            assert calls == (["baseline", "compare", "closed"] if baseline_ready else ["baseline", "closed"])
+            service._record = None
+            assert service.get(run["id"])["route_evidence"] == evidence
+            assert "graph" not in service.list_runs()[0]["route_evidence"]
+        finally:
+            await service.shutdown()
+    asyncio.run(scenario())
+
+
+def test_cancel_during_snmp_baseline_does_not_spawn_iperf(engine, fakes):
+    async def scenario():
+        entered, closed = asyncio.Event(), asyncio.Event()
+
+        class Sampler:
+            async def begin(self):
+                entered.set()
+                await asyncio.Event().wait()
+
+            async def close(self):
+                closed.set()
+
+        async def prepare(_source, _target):
+            return Sampler()
+
+        service = NetworkTestService(engine, binary_path="iperf3", prepare_route_sampler=prepare)
+        await service.start()
+        try:
+            run = await service.start_test(request())
+            await asyncio.wait_for(entered.wait(), 2)
+            result = await service.cancel(run["id"])
+            assert result["status"] == "cancelled" and closed.is_set()
+            assert result["route_evidence"]["status"] == "unavailable"
+            assert not fakes["processes"]
+        finally:
+            await service.shutdown()
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("direction", ["send", "receive", "both"])
 @pytest.mark.parametrize("protocol", ["TCP", "UDP"])
 def test_truthful_stream_and_endpoint_summaries(engine, fakes, direction, protocol):

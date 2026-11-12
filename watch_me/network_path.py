@@ -13,6 +13,7 @@ from typing import Any
 
 
 _IFCONFIG = "/sbin/ifconfig"
+_ARP = "/usr/sbin/arp"
 _SOURCE_TIMEOUT = 2.0
 _MAX_IFCONFIG_BYTES = 256 * 1024
 _MAX_CANDIDATE_PATHS = 3
@@ -63,30 +64,30 @@ def _route_source_ip(target_ip: str) -> str:
     return local_ip
 
 
-async def _ifconfig_output() -> str:
-    if not os.path.isfile(_IFCONFIG) or not os.access(_IFCONFIG, os.X_OK):
-        raise OSError("Local /sbin/ifconfig is unavailable")
+async def _system_output(executable: str, *args: str, limit: int, timeout: float) -> str:
+    if not os.path.isfile(executable) or not os.access(executable, os.X_OK):
+        raise OSError("Local interface inspection command is unavailable")
     process = None
 
     async def read_bounded() -> bytes:
         nonlocal process
         process = await asyncio.create_subprocess_exec(
-            _IFCONFIG, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            executable, *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
         )
         chunks = bytearray()
         while True:
-            chunk = await process.stdout.read(min(8192, _MAX_IFCONFIG_BYTES + 1 - len(chunks)))
+            chunk = await process.stdout.read(min(8192, limit + 1 - len(chunks)))
             if not chunk:
                 break
             chunks.extend(chunk)
-            if len(chunks) > _MAX_IFCONFIG_BYTES:
-                raise ValueError("ifconfig output exceeded the local inspection limit")
+            if len(chunks) > limit:
+                raise ValueError("Interface output exceeded the local inspection limit")
         if await process.wait() != 0:
-            raise OSError("ifconfig could not inspect local interfaces")
+            raise OSError("Interface command could not inspect local interfaces")
         return bytes(chunks)
 
     try:
-        output = await asyncio.wait_for(read_bounded(), timeout=_SOURCE_TIMEOUT)
+        output = await asyncio.wait_for(read_bounded(), timeout=timeout)
     except BaseException:
         if process is not None:
             if process.returncode is None:
@@ -97,6 +98,29 @@ async def _ifconfig_output() -> str:
             await process.wait()
         raise
     return output.decode("utf-8", errors="replace")
+
+
+async def _ifconfig_output() -> str:
+    return await _system_output(_IFCONFIG, limit=_MAX_IFCONFIG_BYTES, timeout=_SOURCE_TIMEOUT)
+
+
+async def get_cached_neighbor_mac(target: str, interface: str | None) -> str | None:
+    # Read an exact, interface-scoped cache entry. Never probe the LAN to populate it.
+    if _ipv4(target) != target or not interface or not re.fullmatch(r"en[0-9]{1,3}", interface):
+        return None
+    try:
+        output = await _system_output(_ARP, "-n", target, limit=2048, timeout=0.6)
+    except (OSError, ValueError, TimeoutError):
+        return None
+    matches = set()
+    for line in output.splitlines():
+        entry = re.search(r"\(([^)]+)\) at ([0-9a-fA-F:]+) on (\S+)", line)
+        if not entry or (entry[1], entry[3]) != (target, interface) or "published" in line or "proxy" in line:
+            continue
+        mac = _mac(":".join(part.zfill(2) for part in entry[2].split(":")))
+        if mac and not int(mac[:2], 16) & 1:
+            matches.add(mac)
+    return next(iter(matches)) if len(matches) == 1 else None
 
 
 def _interface_for_ip(output: str, ip: str) -> tuple[str | None, str | None, str | None]:
@@ -329,7 +353,7 @@ def _candidate_paths(adjacency: dict[str, list[tuple[str, str]]], nodes: dict[st
     return paths, limited
 
 
-def build_network_path(devices: list[dict[str, Any]], links: list[dict[str, Any]], source: dict[str, Any], target_ip: str) -> dict[str, Any]:
+def build_network_path(devices: list[dict[str, Any]], links: list[dict[str, Any]], source: dict[str, Any], target_ip: str, *, target_mac: str | None = None) -> dict[str, Any]:
     """Copy topology, then infer up to three candidates without mutating inputs.
 
     ``source`` on output links summarizes observation sources and directions.
@@ -353,12 +377,20 @@ def build_network_path(devices: list[dict[str, Any]], links: list[dict[str, Any]
     source_matches = sorted(key for key, item in by_id.items() if
                             (source_ip and source_ip in _device_ips(item)) or (source_mac and source_mac in _device_macs(item)))
     target_matches = sorted(key for key, item in by_id.items() if target and target in _device_ips(item))
+    if not target_matches and target and (neighbor := _mac(target_mac)):
+        target_matches = sorted(
+            key for key, item in by_id.items()
+            if _text(item.get("device_type")).lower() in _ENDPOINT_TYPES
+            and not _device_ips(item) and neighbor in _device_macs(item)
+        )
+        if target_matches:
+            warnings.append("Destination matched by the local IPv4 neighbor cache and inventory MAC, not by name.")
     result = {
         "nodes": nodes, "links": edges,
         "source_node_id": source_matches[0] if len(source_matches) == 1 else None,
         "target_node_id": target_matches[0] if len(target_matches) == 1 else None,
         "path_node_ids": [], "path_link_ids": [], "status": "unknown", "reason": "",
-        "warnings": warnings, "alternatives": 0,
+        "warnings": warnings, "alternatives": 0, "candidates": [], "search_limited": False,
     }
     if len(source_matches) > 1 or len(target_matches) > 1:
         result.update(status="ambiguous", reason="Source IP/MAC or target IP matches multiple topology nodes; no attachment was guessed.")
@@ -371,6 +403,20 @@ def build_network_path(devices: list[dict[str, Any]], links: list[dict[str, Any]
         missing.append("Target IP has no exact topology match" if target else "Target must be a numeric IPv4 address")
     if missing:
         result["reason"] = "; ".join(missing) + "; no attachment was guessed."
+        # A verified attachment can still be measured when the opposite endpoint
+        # is absent. It must never be promoted to an end-to-end path.
+        known = result["target_node_id"] or result["source_node_id"]
+        adjacent = [
+            edge for edge in edges if known and known in (edge["from_device_id"], edge["to_device_id"])
+            and _usable_link(raw_links[edge["id"]], edge, by_id)
+            and any(by_id[edge[key]].get("device_type") == "switch" for key in ("from_device_id", "to_device_id"))
+        ]
+        for edge in adjacent[:_MAX_CANDIDATE_PATHS]:
+            peer = edge["to_device_id"] if edge["from_device_id"] == known else edge["from_device_id"]
+            if peer != known:
+                node_ids = [peer, known] if result["target_node_id"] else [known, peer]
+                result["candidates"].append(dict(node_ids=node_ids, link_ids=[edge["id"]], complete=False))
+        result["search_limited"] = len(adjacent) > _MAX_CANDIDATE_PATHS
         return result
     source_id, target_id = source_matches[0], target_matches[0]
     if source_id == target_id:
@@ -386,6 +432,8 @@ def build_network_path(devices: list[dict[str, Any]], links: list[dict[str, Any]
     for neighbors in adjacency.values():
         neighbors.sort()
     paths, limited = _candidate_paths(adjacency, node_index, source_id, target_id)
+    result["search_limited"] = limited
+    result["candidates"] = [dict(node_ids=nodes, link_ids=links, complete=True) for nodes, links in paths]
     if limited:
         warnings.append(
             "Bounded candidate search stopped early; additional paths may exist "
