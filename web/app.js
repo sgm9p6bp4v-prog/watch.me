@@ -53,6 +53,7 @@ const appState = {
   historyRefreshTimer: null,
   historyRefreshError: "",
   snapshotRequest: null,
+  snapshotUnavailable: false,
   snapshotWriteGeneration: 0,
   snapshotWritesPending: 0,
   snapshotRefreshPending: false,
@@ -118,7 +119,6 @@ const presentationParts = {
   patternBreak: document.querySelector(".pattern-break img"),
   actions: document.querySelector(".dashboard-action-row"),
   summary: document.getElementById("presentationSeedSummary"),
-  ops: document.getElementById("dashboardOpsGrid"),
   cards: document.getElementById("presentationDashboardCards"),
   deviceHeader: document.querySelector(".devices-showcase-header"),
   deviceToggle: document.querySelector(".devices-monitor-tools"),
@@ -273,7 +273,6 @@ function updatePresentationProgress() {
   for (const element of [parts.actions, parts.summary]) {
     move(element, dashboardProgress, (1 - dashboardProgress) * -86);
   }
-  move(parts.ops, dashboardProgress);
   move(parts.cards, dashboardProgress, 0, (1 - dashboardProgress) * 92);
   move(parts.deviceHeader, devicesProgress, 0, (1 - devicesProgress) * 28);
   move(parts.deviceToggle, devicesProgress, 0, (1 - devicesProgress) * 28);
@@ -436,6 +435,10 @@ function handlePresentationWheel(event) {
   if (event.ctrlKey || event.metaKey || event.shiftKey || Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
   if (!event.deltaY || !event.cancelable) return;
   const target = event.target instanceof Element ? event.target : null;
+  if (target?.closest(".monitoring-status-panel")) {
+    if (!getInternalScrollTarget(target, event.deltaY)) event.preventDefault();
+    return;
+  }
   const overlayOpen = appState.historyOverlayOpen
     || document.getElementById("liveSetupModal")?.hidden === false
     || document.getElementById("clearAllModal")?.hidden === false;
@@ -630,6 +633,7 @@ function applyActionSnapshot(result) {
     return false;
   }
   appState.snapshot = result.snapshot;
+  appState.snapshotUnavailable = false;
   return true;
 }
 
@@ -723,14 +727,9 @@ function getPollingSettings() {
 function getSeedSummaryText() {
   const seeds = appState.snapshot.seeds || [];
   const smcSources = appState.snapshot.smc_sources || [];
-  const polling = getPollingSettings();
   const runtime = appState.snapshot.runtime || {};
   const mode = appState.snapshot.mode || "mock";
-  const auto = polling.backend_auto_poll ? `auto ${polling.backend_interval_seconds || 30}s` : "manual poll";
-  const pollerStatus = runtime.external_poller_alive
-    ? `poller ${polling.external_poller_status || "running"}`
-    : "poller offline";
-  if (seeds.length === 0 && smcSources.length === 0) return `${mode} mode / ${auto}`;
+  if (seeds.length === 0 && smcSources.length === 0) return mode === "live" ? "No hosts added" : `${mode} mode`;
   const loadedCredentials = Number(runtime.seed_credentials_loaded || 0);
   const savedCredentials = Number(runtime.seed_credentials_saved || 0);
   if (mode === "live" && seeds.length > 0 && loadedCredentials === 0) {
@@ -742,7 +741,7 @@ function getSeedSummaryText() {
   const credentialSummary = savedCredentials > 0 ? ` / ${loadedCredentials} credentials loaded` : "";
   const smcUp = smcSources.filter((source) => source.status === "up").length;
   const smcSummary = smcSources.length ? ` / ${smcSources.length} SMC / ${smcUp} up` : "";
-  return `${seeds.length} seed / ${ok} up${credentialSummary}${smcSummary} / ${auto} / ${pollerStatus}`;
+  return `${seeds.length} seed / ${ok} up${credentialSummary}${smcSummary}`;
 }
 
 function updateSeedSummary() {
@@ -759,118 +758,70 @@ function formatAge(seconds) {
   return `${Math.round(value / 86400)}d`;
 }
 
-function formatDurationMs(value) {
-  if (value === null || value === undefined || Number.isNaN(Number(value))) return "n/a";
-  const ms = Number(value);
-  if (ms < 1000) return `${Math.round(ms)}ms`;
-  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
-  return `${Math.round(ms / 60_000)}m`;
-}
-
 function getOperationalSummary() {
   return appState.snapshot.operational_summary || {};
 }
 
-function operationalTone(status) {
-  if (["ok", "fresh", "strong", "succeeded"].includes(status)) return "ok";
-  if (["warning", "stale", "mixed", "partial", "collection_stale"].includes(status)) return "warning";
-  if (["critical", "down", "failed", "progress_overdue"].includes(status)) return "down";
-  return "neutral";
-}
-
-function renderProblemRows(problems) {
-  if (!Array.isArray(problems)) {
-    return `<li><strong>Unknown</strong><small>Operational status unavailable</small></li>`;
-  }
-  if (!problems?.length) {
-    return `<li><strong>Clear</strong><small>No open operational issue</small></li>`;
-  }
-  return problems
-    .slice(0, 3)
-    .map(
-      (problem) => `
-        <li>
-          <strong>${escapeHtml(problem.title || "Problem")}</strong>
-          <small>${escapeHtml(problem.detail || "")}</small>
-        </li>
-      `
-    )
-    .join("");
-}
-
-function renderDashboardOps() {
-  const target = document.getElementById("dashboardOpsGrid");
-  if (!target) return;
+function getMonitoringHealth() {
   const ops = getOperationalSummary();
   const poll = ops.poll_health || {};
-  const topology = ops.topology_evidence || {};
   const latest = ops.latest_data || {};
-  const problems = Array.isArray(ops.problems) ? ops.problems.filter((problem) => !problem.suppressed) : null;
-  const excluded = getAlertCounts().excluded;
   const lastRun = poll.last_run || appState.snapshot.runtime?.last_poll_run || {};
   const overdue = poll.progress_overdue === true || poll.status === "progress_overdue";
   const collectionStale = poll.collection_stale === true || poll.status === "collection_stale";
-  const pollStatus = overdue ? "progress overdue" : collectionStale ? "collection stale"
-    : poll.poller_alive === false ? "offline"
-      : poll.poller_alive === true ? lastRun.status || poll.poller_status || "running" : poll.status || "unknown";
-  const pollTone = overdue ? "progress_overdue" : collectionStale ? "collection_stale"
-    : poll.poller_alive === false ? "down" : poll.status || pollStatus;
   const missing = historyNumber(latest.missing_interfaces);
   const stale = historyNumber(latest.stale_interfaces);
   const latestStatus = latest.status === "fresh" && (missing > 0 || stale > 0) ? "partial" : latest.status || "unknown";
-  const topologyStatus = topology.status || "empty";
-  const problemStatus = problems?.length ? problems[0].severity || "warning"
-    : !problems ? "unknown" : overdue || collectionStale || ["partial", "stale", "unknown"].includes(latestStatus) ? "warning" : "ok";
-  const tiles = [
-    {
-      label: "Poll Health",
-      tone: "neutral",
-      value: pollStatus,
-      status: pollTone,
-      meta: `${poll.auto_poll ? `auto ${poll.interval_seconds || 30}s` : "manual"} / ${poll.poller_status || "unknown"}`,
-      detail: `${overdue ? `no progress / run age ${formatAge(poll.run_age_seconds)}` : `last ${formatDurationMs(lastRun.duration_ms)}`} / ${formatCount(lastRun.successes)} ok / ${formatCount(lastRun.failures)} failed${overdue && collectionStale ? " / collection stale" : ""}`
-    },
-    {
-      label: "Topology Evidence",
-      tone: "orange",
-      value: topology.total_links ? `${topology.score || 0}%` : "n/a",
-      status: topologyStatus,
-      meta: `${topology.confirmed_links || 0} confirmed / ${topology.pending_links || 0} pending`,
-      detail: `${topology.low_confidence_links || 0} weak / ${topology.directness?.direct || 0} direct / ${topology.directness?.["probable-direct"] || 0} probable`
-    },
-    {
-      label: "Latest Data",
-      tone: "teal",
-      value: latestStatus,
-      status: latestStatus,
-      meta: historyNumber(latest.latest_sample_age_seconds) === null ? "Sample age unknown" : `newest sample ${formatAge(latest.latest_sample_age_seconds)} ago`,
-      detail: `${formatCount(latest.interfaces_total)} interfaces / ${formatCount(missing)} missing / ${formatCount(stale)} stale`
-    },
-    {
-      label: "Problems",
-      tone: "black",
-      value: problems ? String(problems.length) : "unknown",
-      status: problemStatus,
-      meta: `${problems?.[0]?.title || (problemStatus === "warning" ? "check poll/data status" : problems ? "no open problems" : "status unavailable")}${excluded ? ` / ${excluded} excluded alerts` : ""}`,
-      detailHtml: `<ol class="ops-problem-list">${renderProblemRows(problems?.length === 0 && problemStatus === "warning"
-        ? [{ severity: "warning", title: "Poll/data status", detail: "Incomplete or overdue observations" }] : problems)}</ol>`
-    }
-  ];
+  const [, label, tone] = [
+    [appState.snapshotUnavailable, "Data unavailable", "down"],
+    [appState.snapshot.mode === "mock", "Demo mode", "neutral"],
+    [poll.poller_alive === false, "Poller offline", "down"],
+    [overdue, "Poll overdue", "down"],
+    [lastRun.status === "failed" || poll.status === "down", "Poll failed", "down"],
+    [collectionStale, "Collection stale", "warning"],
+    [latestStatus === "stale", "Data stale", "warning"],
+    [latestStatus === "partial" || lastRun.status === "partial", "Partial data", "warning"],
+    [poll.poller_alive === true && poll.status === "ok" && latestStatus === "fresh", "Monitoring", "ok"],
+    [true, "Status unknown", "neutral"]
+  ].find(([matches]) => matches);
+  return { label, tone, poll, lastRun, latest, latestStatus, missing, stale, collectionStale };
+}
 
-  target.innerHTML = tiles
-    .map(
-      (tile) => `
-        <article class="ops-tile" data-tone="${tile.tone}">
-          <div class="ops-tile-content">
-            <h3 class="dashboard-card-title">${escapeHtml(tile.label)}</h3>
-            <strong class="ops-result" data-status="${operationalTone(tile.status)}">${escapeHtml(tile.value)}</strong>
-            <small>${escapeHtml(tile.meta)}</small>
-            ${tile.detailHtml || `<em>${escapeHtml(tile.detail || "")}</em>`}
-          </div>
-        </article>
-      `
-    )
-    .join("");
+function renderMonitoringStatus() {
+  const button = document.getElementById("monitoringStatusButton");
+  const labelNode = document.getElementById("monitoringStatusLabel");
+  const target = document.getElementById("monitoringStatusDetails");
+  if (!button || !labelNode || !target) return;
+  const { label, tone, poll, lastRun, latest, latestStatus, missing, stale, collectionStale } = getMonitoringHealth();
+  button.dataset.status = tone;
+  if (labelNode.textContent !== label) labelNode.textContent = label;
+
+  const successful = lastRun.status === "succeeded" ? lastRun
+    : appState.snapshot.poll_runs?.find((run) => run.status === "succeeded");
+  const finished = Date.parse(successful?.finished_at || "");
+  const age = historyNumber(latest.latest_sample_age_seconds);
+  const interval = historyNumber(poll.interval_seconds);
+  const rows = [
+    ["Poller", poll.poller_alive === false ? "Offline" : poll.poller_alive === true ? poll.poller_status || "Online" : "Unknown"],
+    ["Schedule", poll.auto_poll === true ? interval === null ? "Automatic" : `Every ${interval} s` : poll.auto_poll === false ? "Manual" : "Unknown"],
+    ["Last poll", lastRun.status ? `${lastRun.status} / ${formatCount(lastRun.successes)} ok / ${formatCount(lastRun.failures)} failed` : "Unknown"],
+    ["Last successful poll", Number.isFinite(finished) ? new Date(finished).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" }) : "Unknown"],
+    ["Collection", collectionStale ? "Stale" : poll.collection_stale === false ? "Not stale" : "Unknown"],
+    ["Latest data", `${latestStatus}${age === null ? "" : ` / newest sample ${formatAge(age)} ago`}`],
+    ["Interfaces", `${formatCount(latest.interfaces_total)} total / ${formatCount(missing)} missing / ${formatCount(stale)} stale`]
+  ];
+  target.innerHTML = `${appState.snapshotUnavailable ? '<p class="monitoring-status-notice">Showing the last received data, if available.</p>' : ""}
+    <dl>${rows.map(([name, value]) => `<div><dt>${name}</dt><dd>${escapeHtml(value)}</dd></div>`).join("")}</dl>`;
+}
+
+function setMonitoringStatusOpen(open, restoreFocus = false) {
+  const panel = document.getElementById("monitoringStatusPanel");
+  const button = document.getElementById("monitoringStatusButton");
+  if (!panel || !button) return;
+  if (open) cancelPresentationScroll();
+  panel.hidden = !open;
+  button.setAttribute("aria-expanded", String(open));
+  if (restoreFocus) button.focus({ preventScroll: true });
 }
 
 function renderTopologyEvidencePanel() {
@@ -918,6 +869,7 @@ function loadSnapshot() {
       return;
     }
     appState.snapshot = snapshot;
+    appState.snapshotUnavailable = false;
     appState.interfaceAlertingEdits.forEach((edit, key) => {
       if (edit.awaitingSnapshot && !edit.pending) appState.interfaceAlertingEdits.delete(key);
     });
@@ -933,6 +885,10 @@ function loadSnapshot() {
   }).catch((error) => {
     const backendState = document.getElementById("backendState");
     if (backendState) backendState.textContent = `Snapshot unavailable; retrying: ${error.message}`;
+    if (appState.snapshot === previous && generation === appState.snapshotWriteGeneration) {
+      appState.snapshotUnavailable = true;
+      renderMonitoringStatus();
+    }
     throw error;
   }).finally(() => {
     if (appState.snapshotRequest === request) appState.snapshotRequest = null;
@@ -973,13 +929,33 @@ function renderKpis() {
     .join("");
 }
 
-function renderDashboardAlertDetail() {
+function renderMonitoringIssues(health) {
+  const entries = getOperationalSummary().problems;
+  // The server also summarizes the alert queue and topology evidence in this list.
+  const issues = Array.isArray(entries) ? entries.filter((issue) => !issue.suppressed
+    && !/^\d+ (active alert|low-confidence link)\(s\)$/.test(issue.title || "")) : [];
+  const message = appState.snapshotUnavailable || !Array.isArray(entries) ? "Monitoring status unavailable"
+    : !["ok", "neutral"].includes(health.tone) ? health.label
+      : health.label === "Status unknown" ? "Data freshness unknown" : "No monitoring issues reported";
+  return `
+    <section class="dashboard-monitoring-issues" aria-label="Monitoring issues">
+      <h4>Monitoring issues</h4>
+      ${!issues.length || appState.snapshotUnavailable ? `<p>${escapeHtml(message)}</p>` : ""}
+      ${issues.length ? `<ul>${issues.map((issue) => `
+        <li><strong>${escapeHtml(issue.title || "Problem")}</strong><p>${escapeHtml(issue.detail || "")}</p></li>`).join("")}</ul>` : ""}
+    </section>
+  `;
+}
+
+function renderDashboardAlertDetail(health = getMonitoringHealth()) {
   const alerts = appState.snapshot.alerts.filter((alert) => !alert.suppressed && alert.state !== "resolved");
   const excluded = getAlertCounts().excluded;
   const thresholdSummary = renderAlertRateThresholds();
+  const monitoringIssues = renderMonitoringIssues(health);
   if (alerts.length === 0) {
     return `
       <section class="dashboard-card-detail dashboard-alert-detail">
+        ${monitoringIssues}
         <div class="dashboard-detail-heading">
           <span>Alert queue</span>
           <strong>0</strong>
@@ -992,6 +968,7 @@ function renderDashboardAlertDetail() {
 
   return `
     <section class="dashboard-card-detail dashboard-alert-detail" aria-label="Alert details">
+      ${monitoringIssues}
       <div class="dashboard-detail-heading">
         <span>Alert queue</span>
         <strong>${alerts.length}</strong>
@@ -1107,7 +1084,7 @@ function renderPresentationDashboard() {
   const activeCard = cardsTarget.querySelector(".dashboard-card.is-interacting");
   const activeTone = activeCard?.dataset.tone;
   const activeReveal = Number(activeCard?.dataset.reveal || 0);
-  renderDashboardOps();
+  const monitoring = getMonitoringHealth();
 
   const managed = getManagedDevices();
   const up = managed.filter((device) => device.status === "up").length;
@@ -1137,8 +1114,9 @@ function renderPresentationDashboard() {
       title: "Active<br>Alerts",
       value: counts.active,
       foot: `${counts.acknowledged} acknowledged / ${counts.excluded} excluded`,
+      note: monitoring.tone === "warning" || monitoring.tone === "down" ? monitoring.label : "",
       icon: "/assets/media/full-stack-support-icon.svg",
-      detail: renderDashboardAlertDetail()
+      detail: renderDashboardAlertDetail(monitoring)
     },
     {
       tone: "neutral",
@@ -1162,7 +1140,7 @@ function renderPresentationDashboard() {
             <h3 class="dashboard-card-title">${card.title}</h3>
             <img class="dashboard-card-icon" src="${card.icon}" alt="" />
             <strong class="dashboard-card-value">${escapeHtml(card.value)}</strong>
-            <span class="dashboard-card-foot">${escapeHtml(card.foot)}</span>
+            <span class="dashboard-card-foot">${escapeHtml(card.foot)}${card.note ? `<strong class="dashboard-card-note">${escapeHtml(card.note)}</strong>` : ""}</span>
           </div>
           ${card.detail || ""}
         </article>
@@ -3893,6 +3871,7 @@ function renderSettings() {
 }
 
 function switchView(view, behavior = "smooth") {
+  setMonitoringStatusOpen(false);
   if (view !== "history") {
     setHistoryOverlayOpen(false, false);
   }
@@ -4104,7 +4083,7 @@ function renderAll() {
   renderTopology();
   renderShowcaseTopology();
   renderTopologyEvidencePanel();
-  renderDashboardOps();
+  renderMonitoringStatus();
   renderPresentationDashboard();
   renderPresentationDevices();
   renderDeviceHistory();
@@ -4118,6 +4097,14 @@ function bindEvents() {
   });
   document.querySelectorAll("[data-view-target]").forEach((item) => {
     item.addEventListener("click", () => switchView(item.dataset.viewTarget));
+  });
+  const monitoringPanel = document.getElementById("monitoringStatusPanel");
+  const monitoringButton = document.getElementById("monitoringStatusButton");
+  monitoringButton?.addEventListener("click", () => setMonitoringStatusOpen(monitoringPanel?.hidden !== false));
+  document.addEventListener("pointerdown", (event) => {
+    if (monitoringPanel?.hidden === false && !monitoringPanel.contains(event.target) && !monitoringButton?.contains(event.target)) {
+      setMonitoringStatusOpen(false);
+    }
   });
   document.getElementById("runDiscoveryButton")?.addEventListener("click", runDiscovery);
   document.getElementById("showcaseZoomIn")?.addEventListener("click", () => setShowcaseZoom(getAppliedShowcaseZoom() + 0.14));
@@ -4213,6 +4200,8 @@ function bindEvents() {
         setLiveSetupOpen(false);
       } else if (appState.historyOverlayOpen) {
         setHistoryOverlayOpen(false);
+      } else if (monitoringPanel?.hidden === false) {
+        setMonitoringStatusOpen(false, true);
       }
     }
   });

@@ -617,44 +617,62 @@ test("monitor cards separate personal unknown traffic from the shared port aggre
   assert.doesNotMatch(html, /\b0 bps|\b0 errors|\b0 discards/);
 });
 
-test("operational tiles show partial/missing/stale data and overdue collection, never merely running", () => {
+test("monitoring status reports degraded collection and keeps topology evidence out of the menu", () => {
   const h = harness();
-  h.elements.set("dashboardOpsGrid", new h.Element());
+  for (const id of ["monitoringStatusButton", "monitoringStatusLabel", "monitoringStatusDetails"]) h.elements.set(id, new h.Element());
   h.state.snapshot.operational_summary = {
     poll_health: { status: "ok", poller_alive: true, progress_overdue: true, collection_stale: true, last_run: { status: "running" } },
     topology_evidence: { total_links: 11, score: 9, status: "mixed" },
     latest_data: { status: "partial", interfaces_total: 10, missing_interfaces: 2, stale_interfaces: 3, latest_sample_age_seconds: 5 },
     problems: []
   };
-  h.context.renderDashboardOps();
-  let html = h.elements.get("dashboardOpsGrid").innerHTML;
-  assert.deepEqual([...html.matchAll(/<article class="ops-tile" data-tone="([^"]+)">/g)].map((match) => match[1]),
-    ["neutral", "orange", "teal", "black"]);
-  assert.equal([...html.matchAll(/data-status=/g)].length, 4);
-  assert.match(html, /<strong class="ops-result" data-status="down">progress overdue<\/strong>/);
-  assert.match(html, /<strong class="ops-result" data-status="warning">9%<\/strong>/);
-  assert.match(html, /10 interfaces \/ 2 missing \/ 3 stale/);
-  assert.match(html, /collection stale/);
-  assert.doesNotMatch(html, />running<\/strong>|<strong>Clear<\/strong>|ops-problem-dot/);
-  h.state.snapshot.operational_summary.poll_health.progress_overdue = false;
-  h.context.renderDashboardOps();
-  html = h.elements.get("dashboardOpsGrid").innerHTML;
-  assert.match(html, /<strong class="ops-result" data-status="warning">collection stale<\/strong>/);
-  for (const [status, tone] of [["partial", "warning"], ["unknown", "neutral"], ["stale", "warning"], ["fresh", "ok"]]) {
-    Object.assign(h.state.snapshot.operational_summary.latest_data, { status, missing_interfaces: 0, stale_interfaces: 0 });
-    h.context.renderDashboardOps();
-    const result = '<strong class="ops-result" data-status="' + tone + '">' + status + "</strong>";
-    assert.ok(h.elements.get("dashboardOpsGrid").innerHTML.includes(result));
+  h.state.snapshot.poll_runs = [{ status: "failed", finished_at: "2026-11-10T12:00:00Z" }, { status: "succeeded", finished_at: "2026-11-01T12:00:00Z" }];
+  const { poll_health: poll, latest_data: latest } = h.state.snapshot.operational_summary;
+  const check = (label, tone) => {
+    h.context.renderMonitoringStatus();
+    assert.equal(h.elements.get("monitoringStatusLabel").textContent, label);
+    assert.equal(h.elements.get("monitoringStatusButton").dataset.status, tone);
+  };
+  check("Poll overdue", "down");
+  let html = h.elements.get("monitoringStatusDetails").innerHTML;
+  assert.match(html, /10 total \/ 2 missing \/ 3 stale/);
+  assert.match(html, /Last successful poll<\/dt><dd>1 Nov 2026/);
+  assert.doesNotMatch(html, /10 Nov|9%|Topology Evidence/);
+  poll.progress_overdue = false;
+  check("Collection stale", "warning");
+  poll.poller_alive = false;
+  check("Poller offline", "down");
+  Object.assign(poll, { poller_alive: true, collection_stale: false });
+  for (const [status, label, tone] of [["partial", "Partial data", "warning"], ["unknown", "Status unknown", "neutral"], ["stale", "Data stale", "warning"], ["fresh", "Monitoring", "ok"]]) {
+    Object.assign(latest, { status, missing_interfaces: 0, stale_interfaces: 0 });
+    check(label, tone);
   }
-  Object.assign(h.state.snapshot.operational_summary.latest_data, { status: "fresh", missing_interfaces: 1 });
-  h.context.renderDashboardOps();
-  assert.match(h.elements.get("dashboardOpsGrid").innerHTML, /<strong class="ops-result" data-status="warning">partial<\/strong>/);
+  latest.missing_interfaces = 1;
+  check("Partial data", "warning");
+  h.state.snapshotUnavailable = true;
+  check("Data unavailable", "down");
+  assert.match(h.elements.get("monitoringStatusDetails").innerHTML, /last received data/);
+  h.state.snapshotUnavailable = false;
   h.state.snapshot.operational_summary = {};
-  h.context.renderDashboardOps();
-  html = h.elements.get("dashboardOpsGrid").innerHTML;
-  assert.match(html, /Sample age unknown/);
-  assert.match(html, /unknown interfaces \/ unknown missing \/ unknown stale/);
-  assert.doesNotMatch(html, />offline<\/strong>|<strong>Clear<\/strong>/);
+  check("Status unknown", "neutral");
+  html = h.elements.get("monitoringStatusDetails").innerHTML;
+  assert.match(html, /unknown total \/ unknown missing \/ unknown stale/);
+});
+
+test("Active Alerts separates monitoring failures from device alerts and topology evidence", () => {
+  const h = harness();
+  h.state.snapshot.operational_summary = {
+    poll_health: { poller_alive: false },
+    problems: [
+      { title: "1 active alert(s)", detail: "Alert aggregate" },
+      { title: "2 low-confidence link(s)", detail: "Topology aggregate" },
+      { title: "Poller offline", detail: "Missing heartbeat" },
+      { title: "Suppressed fault", suppressed: true }
+    ]
+  };
+  const html = h.context.renderDashboardAlertDetail();
+  assert.match(html, /Monitoring issues[\s\S]*Missing heartbeat[\s\S]*Alert queue[\s\S]*No active alerts/);
+  assert.doesNotMatch(html, /Alert aggregate|Topology aggregate|Suppressed fault/);
 });
 
 test("threshold settings and in-app alert details use per-second rate keys, never lifetime counter values", () => {
@@ -844,7 +862,7 @@ test("isolated browser fixture verifies truthful monitor/history/operational vie
   const snapshot = { devices: [
     { ...device, id: "core-01", name: "Rack A", asset_mac: "02:00:00:00:00:01" }, device,
     { id: "switch", name: "Source switch", device_type: "switch", interfaces: [{ id: "uplink", in_bps: 200_000_000, out_bps: 300_000_000, measurement_quality: "ok", measurement_source: "snmp" }] }
-  ], links: [], alerts: [], events: [], seeds: [], metric_catalog: [], runtime: {}, device_labels: {},
+  ], mode: "live", links: [], alerts: [], events: [], seeds: [], metric_catalog: [], runtime: {}, device_labels: {},
   settings: { polling: {}, security: {}, thresholds: { interface_error_rate: 0.5, interface_discard_rate: 2 } },
   operational_summary: {
     poll_health: { status: "ok", poller_alive: true, auto_poll: true, interval_seconds: 30, progress_overdue: true, collection_stale: true, last_run: { status: "running", successes: 0, failures: 1 } },
@@ -934,13 +952,33 @@ test("isolated browser fixture verifies truthful monitor/history/operational vie
       await page.mouse.move(0, 0);
       await page.waitForFunction(() => [...document.querySelectorAll(".dashboard-card-icon")].every((image) => image.complete && image.naturalWidth > 0));
       await page.screenshot({ path: join(output, `dashboard-${name}.png`), animations: "disabled" });
-      const operational = await page.locator("#dashboardOpsGrid").evaluate((target) => ({
-        text: target.textContent,
-        overflowing: [...target.querySelectorAll(".ops-tile, .ops-tile-content, .ops-tile-content > *")].filter((node) => node.scrollWidth > node.clientWidth + 1).map((node) => node.className || node.tagName)
-      }));
-      assert.match(operational.text, /progress overdue/);
-      assert.match(operational.text, /10 interfaces \/ 2 missing \/ 3 stale/);
+      assert.equal(await page.locator("#dashboardOpsGrid").count(), 0);
+      const statusButton = page.locator("#monitoringStatusButton");
+      const statusPanel = page.locator("#monitoringStatusPanel");
+      assert.equal(await statusButton.textContent().then((text) => text.trim()), "Poll overdue");
+      assert.equal(await statusPanel.isVisible(), false);
+      await statusButton.click();
+      assert.equal(await statusButton.getAttribute("aria-expanded"), "true");
+      assert.match(await statusPanel.textContent(), /10 total \/ 2 missing \/ 3 stale/);
+      const operational = await statusPanel.evaluate((panel) => {
+        const rect = panel.getBoundingClientRect();
+        const nav = panel.closest("nav");
+        const buttons = [...nav.querySelectorAll("button")].filter((button) => button.offsetWidth > 0);
+        return {
+          fits: rect.left >= 0 && rect.right <= innerWidth && rect.bottom <= innerHeight,
+          overflowing: [nav, panel, ...buttons].filter((node) => node.scrollWidth > node.clientWidth + 1).map((node) => node.className)
+        };
+      });
+      assert.equal(operational.fits, true, name);
       assert.deepEqual(operational.overflowing, [], name);
+      await page.screenshot({ path: join(output, "monitoring-" + name + ".png"), animations: "disabled" });
+      await page.keyboard.press("Escape");
+      assert.equal(await statusPanel.isVisible(), false);
+      assert.equal(await statusButton.evaluate((button) => button === document.activeElement), true);
+      await page.mouse.move(0, 0);
+      assert.match(await page.locator(".dashboard-monitoring-issues").textContent(), /Monitoring issues[\s\S]*Poll collection stalled/);
+      assert.match(await page.locator(".dashboard-card-note").textContent(), /Poll overdue/);
+      assert.match(await page.locator("#topologyEvidencePanel").textContent(), /Topology Evidence[\s\S]*9%/);
       assert.match(await page.locator(".dashboard-alert-thresholds").textContent(), /Interface error rate threshold: 0\.5 errors\/s/);
       const layout = await page.locator("#presentationDashboard").evaluate((section) => {
         const bands = [...section.children].map((node) => {
@@ -955,32 +993,23 @@ test("isolated browser fixture verifies truthful monitor/history/operational vie
               && Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y) > 1) overlaps.push([a.name, b.name]);
           }
         }
-        const cardMetrics = (node) => {
-          const { x, width } = node.getBoundingClientRect();
-          const card = getComputedStyle(node);
-          const title = getComputedStyle(node.querySelector(".dashboard-card-title"));
-          return { x, width, background: card.backgroundColor, color: card.color, titleColor: title.color, font: title.fontFamily, weight: title.fontWeight };
-        };
-        const upper = [...section.querySelectorAll(".ops-tile")].map((node) => {
-          const result = node.querySelector(".ops-result");
-          return { ...cardMetrics(node), status: result.dataset.status, resultColor: getComputedStyle(result).color, metaColor: getComputedStyle(result.nextElementSibling).color };
-        });
-        const lower = [...section.querySelectorAll(".dashboard-card")].map(cardMetrics);
-        return { bands, overlaps, upper, lower, assetsRendered: [...section.querySelectorAll("img")].every((image) => image.complete && image.naturalWidth > 0) };
+        return { bands, overlaps, cards: section.querySelectorAll(".dashboard-card").length,
+          assetsRendered: [...section.querySelectorAll("img")].every((image) => image.complete && image.naturalWidth > 0) };
       });
       assert.deepEqual(layout.overlaps, [], name);
       assert.equal(layout.assetsRendered, true, name);
-      assert.deepEqual(layout.upper.map((card) => card.background), layout.lower.map((card) => card.background).reverse(), name);
-      assert.deepEqual(layout.upper.map((card) => card.status), ["down", "warning", "warning", "down"], name);
-      layout.upper.forEach((card, index) => {
-        const lower = layout.lower[index];
-        assert.ok(Math.abs(card.x - lower.x) < 1 && Math.abs(card.width - lower.width) < 1, name);
-        assert.equal(card.font, lower.font, name);
-        assert.equal(card.weight, lower.weight, name);
-        assert.equal(card.titleColor, card.color, name);
-        assert.equal(card.metaColor, card.color, name);
-        assert.notEqual(card.resultColor, card.color, name);
-      });
+      assert.equal(layout.cards, 4, name);
+      if (name === "desktop") {
+        const alertCard = page.locator('.dashboard-card[data-tone="orange"]');
+        await alertCard.locator("h3").hover();
+        await page.mouse.wheel(0, 460);
+        await page.waitForFunction(() => {
+          const rect = document.querySelector(".dashboard-monitoring-issues").getBoundingClientRect();
+          return rect.top > 100 && rect.bottom < innerHeight;
+        });
+        await page.screenshot({ path: join(output, "dashboard-monitoring-issues.png"), animations: "disabled" });
+        await page.mouse.move(0, 0);
+      }
       viewports.push({ name, width, height, history, operational, layout });
     }
     await page.setViewportSize({ width: 1440, height: 1000 });

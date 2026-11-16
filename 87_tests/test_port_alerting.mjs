@@ -50,7 +50,7 @@ function harness() {
   let timerId = 0;
   const timers = new Map();
   const requests = [];
-  const elements = new Map(["backendState", "alertList", "dashboardOpsGrid", "kpiGrid"].map((id) => [id, {
+  const elements = new Map(["backendState", "alertList", "kpiGrid"].map((id) => [id, {
     innerHTML: "", textContent: "", querySelectorAll: () => []
   }]));
   const context = vm.createContext({
@@ -262,9 +262,7 @@ test("suppression has separate counts, no queue actions or recovered claim, and 
   h.context.renderKpis();
   assert.match(h.elements.get("kpiGrid").innerHTML, /1 acknowledged \/ 2 excluded/);
   h.state.snapshot.operational_summary.problems = [{ title: "Hidden fault", severity: "critical", suppressed: true }];
-  h.context.renderDashboardOps();
-  assert.doesNotMatch(h.elements.get("dashboardOpsGrid").innerHTML, /Hidden fault/);
-  assert.match(h.elements.get("dashboardOpsGrid").innerHTML, /2 excluded alerts/);
+  assert.doesNotMatch(h.context.renderDashboardAlertDetail(), /Hidden fault/);
   h.state.snapshot.alerts = h.state.snapshot.alerts.filter((alert) => alert.suppressed);
   assert.match(h.context.renderDashboardAlertDetail(), /No active alerts \/ 2 excluded/);
   assert.equal(h.context.getAlertCounts().resolved, 0);

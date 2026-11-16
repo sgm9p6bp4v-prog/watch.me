@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>watch.me</title>
     <link rel="icon" type="image/png" sizes="512x512" href="/assets/media/favicon.png?v=watch-me-favicon-2" />
-    <link rel="stylesheet" href="/assets/styles.css?v=dashboard-ops-cards-1" />
+    <link rel="stylesheet" href="/assets/styles.css?v=monitoring-status-1" />
   </head>
   <body class="presentation-mode is-home">
     <div class="presentation-shell" id="presentationShell">
@@ -16,6 +16,13 @@
         <button class="landing-link" type="button" data-view-target="topology">Map</button>
         <button class="landing-link" type="button" data-view-target="devices">Monitor</button>
         <button class="landing-cta" type="button" data-view-target="dashboard">Get Started</button>
+        <button class="monitoring-status-button" id="monitoringStatusButton" type="button" aria-expanded="false" aria-controls="monitoringStatusPanel" title="Monitoring status">
+          <span id="monitoringStatusLabel" aria-live="polite">Status unknown</span>
+        </button>
+        <section class="monitoring-status-panel" id="monitoringStatusPanel" aria-labelledby="monitoringStatusHeading" hidden>
+          <h2 id="monitoringStatusHeading">Monitoring status</h2>
+          <div id="monitoringStatusDetails"></div>
+        </section>
       </nav>
 
       <section class="landing-view" data-view-panel="home" aria-label="watch.me landing page">
@@ -52,7 +59,6 @@
       </section>
 
       <section class="dashboard-showcase" id="presentationDashboard" aria-label="Network dashboard">
-        <div class="dashboard-ops-grid" id="dashboardOpsGrid" aria-label="Operational health"></div>
         <div class="dashboard-action-row" aria-label="Dashboard actions">
           <button class="dashboard-action-button dashboard-seed-button" id="presentationSetupButton" type="button">
             <span>Add Host</span>
@@ -249,6 +255,6 @@
     <span id="backendState" hidden>Connecting</span>
     <span id="eventStreamState" hidden>WebSocket pending</span>
 
-    <script src="/assets/app.js?v=dashboard-ops-cards-1" type="module"></script>
+    <script src="/assets/app.js?v=monitoring-status-1" type="module"></script>
   </body>
 </html>
