@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>watch.me</title>
     <link rel="icon" type="image/png" sizes="512x512" href="/assets/media/favicon.png?v=watch-me-favicon-2" />
-    <link rel="stylesheet" href="/assets/styles.css?v=monitoring-status-1" />
+    <link rel="stylesheet" href="/assets/styles.css?v=monitoring-heartbeat-1" />
   </head>
   <body class="presentation-mode is-home">
     <div class="presentation-shell" id="presentationShell">
@@ -15,10 +15,12 @@
         </button>
         <button class="landing-link" type="button" data-view-target="topology">Map</button>
         <button class="landing-link" type="button" data-view-target="devices">Monitor</button>
-        <button class="landing-cta" type="button" data-view-target="dashboard">Get Started</button>
-        <button class="monitoring-status-button" id="monitoringStatusButton" type="button" aria-expanded="false" aria-controls="monitoringStatusPanel" title="Monitoring status">
+        <button class="monitoring-status-button" id="monitoringStatusButton" type="button" aria-expanded="false" aria-controls="monitoringStatusPanel" title="Monitoring status: Status unknown">
+          <!-- Lucide Heart Pulse icon, ISC license. -->
+          <svg width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19.5 12.572 12 20l-7.5-7.428C3.51 11.608 3 10.47 3 9a5 5 0 0 1 9-3 5 5 0 0 1 9 3c0 1.47-.51 2.608-1.5 3.572Z"/><path d="M3.5 12h4.25l1.75-3 2.5 6 2-3h6.5"/></svg>
           <span id="monitoringStatusLabel" aria-live="polite">Status unknown</span>
         </button>
+        <button class="landing-cta" type="button" data-view-target="dashboard">Get Started</button>
         <section class="monitoring-status-panel" id="monitoringStatusPanel" aria-labelledby="monitoringStatusHeading" hidden>
           <h2 id="monitoringStatusHeading">Monitoring status</h2>
           <div id="monitoringStatusDetails"></div>
@@ -255,6 +257,6 @@
     <span id="backendState" hidden>Connecting</span>
     <span id="eventStreamState" hidden>WebSocket pending</span>
 
-    <script src="/assets/app.js?v=monitoring-status-1" type="module"></script>
+    <script src="/assets/app.js?v=monitoring-heartbeat-1" type="module"></script>
   </body>
 </html>

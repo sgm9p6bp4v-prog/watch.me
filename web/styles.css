@@ -90,6 +90,7 @@ body:not(.presentation-mode) .presentation-shell {
 }
 
 .landing-nav {
+  --nav-link-size: 20px;
   position: fixed;
   z-index: 10;
   top: clamp(12px, 1.3vh, 22px);
@@ -97,7 +98,7 @@ body:not(.presentation-mode) .presentation-shell {
   width: min(620px, calc(100vw - 48px));
   min-height: 88px;
   display: grid;
-  grid-template-columns: 66px minmax(0, 1fr) minmax(0, 1fr) 148px 114px;
+  grid-template-columns: 66px minmax(0, 1fr) minmax(0, 1fr) 44px 148px;
   align-items: center;
   gap: 10px;
   border: 1px solid rgba(8, 8, 8, 0.1);
@@ -134,7 +135,7 @@ body:not(.presentation-mode) .presentation-shell {
   padding-inline: 4px;
   color: #070607;
   background: transparent;
-  font-size: 20px;
+  font-size: var(--nav-link-size);
   text-transform: none;
 }
 
@@ -157,29 +158,25 @@ body:not(.presentation-mode) .presentation-shell {
 
 .landing-nav .monitoring-status-button {
   --health-color: #50575a;
+  position: relative;
   display: grid;
-  grid-template-columns: 7px minmax(0, 1fr);
-  align-items: center;
-  gap: 6px;
-  min-height: 44px;
-  padding: 4px 6px;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
   border-radius: 8px;
   background: transparent;
   color: var(--health-color);
-  text-align: start;
-  text-transform: none;
-  font-size: 13px;
-  font-weight: 700;
-  line-height: 1.15;
-  overflow-wrap: anywhere;
+  font-size: var(--nav-link-size);
 }
 
-.monitoring-status-button::before {
-  content: "";
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: currentColor;
+.monitoring-status-button > span {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 .landing-nav .monitoring-status-button[data-status="ok"] { --health-color: #176740; }
@@ -3030,7 +3027,7 @@ tr.clickable-row:hover {
   .landing-nav {
     width: min(560px, calc(100vw - 28px));
     min-height: 72px;
-    grid-template-columns: 54px minmax(0, 1fr) minmax(0, 1fr) 126px 108px;
+    grid-template-columns: 54px minmax(0, 1fr) minmax(0, 1fr) 44px 126px;
     padding: 8px 10px;
   }
 
@@ -3045,7 +3042,6 @@ tr.clickable-row:hover {
 
   .landing-link {
     min-height: 46px;
-    font-size: 20px;
   }
 
   .landing-cta {
@@ -3151,7 +3147,8 @@ tr.clickable-row:hover {
   }
 
   .landing-nav {
-    grid-template-columns: 44px minmax(0, 1fr) minmax(0, 1.5fr) 94px;
+    --nav-link-size: 14px;
+    grid-template-columns: 44px minmax(0, 1fr) minmax(0, 1fr) 44px;
     gap: 4px;
   }
 
@@ -3161,7 +3158,6 @@ tr.clickable-row:hover {
 
   .landing-link {
     padding-inline: 2px;
-    font-size: 14px;
   }
 
   .landing-copy {

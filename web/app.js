@@ -795,6 +795,7 @@ function renderMonitoringStatus() {
   const { label, tone, poll, lastRun, latest, latestStatus, missing, stale, collectionStale } = getMonitoringHealth();
   button.dataset.status = tone;
   if (labelNode.textContent !== label) labelNode.textContent = label;
+  button.title = `Monitoring status: ${label}`;
 
   const successful = lastRun.status === "succeeded" ? lastRun
     : appState.snapshot.poll_runs?.find((run) => run.status === "succeeded");

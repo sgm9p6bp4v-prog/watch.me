@@ -956,6 +956,23 @@ test("isolated browser fixture verifies truthful monitor/history/operational vie
       const statusButton = page.locator("#monitoringStatusButton");
       const statusPanel = page.locator("#monitoringStatusPanel");
       assert.equal(await statusButton.textContent().then((text) => text.trim()), "Poll overdue");
+      assert.equal(await statusButton.getAttribute("title"), "Monitoring status: Poll overdue");
+      const heartbeat = await statusButton.evaluate((button) => {
+        const icon = button.querySelector("svg");
+        return {
+          previous: button.previousElementSibling.textContent.trim(),
+          next: button.nextElementSibling.textContent.trim(),
+          size: icon.getBoundingClientRect().height,
+          linkSize: Number.parseFloat(getComputedStyle(button.previousElementSibling).fontSize),
+          stroke: getComputedStyle(icon).stroke,
+          clippedLabel: getComputedStyle(button.querySelector("span")).clipPath
+        };
+      });
+      assert.equal(heartbeat.previous, "Monitor", name);
+      assert.equal(heartbeat.next, "Get Started", name);
+      assert.equal(heartbeat.size, heartbeat.linkSize, name);
+      assert.equal(heartbeat.stroke, "rgb(156, 32, 40)", name);
+      assert.equal(heartbeat.clippedLabel, "inset(50%)", name);
       assert.equal(await statusPanel.isVisible(), false);
       await statusButton.click();
       assert.equal(await statusButton.getAttribute("aria-expanded"), "true");
