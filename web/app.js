@@ -436,7 +436,6 @@ function handlePresentationWheel(event) {
   if (!event.deltaY || !event.cancelable) return;
   const target = event.target instanceof Element ? event.target : null;
   const overlayOpen = appState.historyOverlayOpen
-    || document.getElementById("speedTestModal")?.open
     || document.getElementById("liveSetupModal")?.hidden === false
     || document.getElementById("clearAllModal")?.hidden === false;
   if (overlayOpen || getInternalScrollTarget(target, event.deltaY)) {
@@ -3949,53 +3948,6 @@ async function clearLiveInventory(resultId = "seedResult") {
   renderAll();
 }
 
-let speedTestReturnFocus = null;
-
-function setSpeedTestOpen(open) {
-  const modal = document.getElementById("speedTestModal");
-  const frame = document.getElementById("speedTestFrame");
-  if (!modal || !frame || modal.open === open) return;
-  if (open) {
-    cancelPresentationScroll();
-    speedTestReturnFocus = document.activeElement;
-    frame.src = frame.dataset.src;
-    modal.showModal();
-    document.body.classList.add("speed-test-open");
-  } else {
-    modal.close();
-  }
-}
-
-function bindSpeedTestDialog() {
-  const modal = document.getElementById("speedTestModal");
-  const frame = document.getElementById("speedTestFrame");
-  if (!modal || !frame) return;
-  document.getElementById("presentationSpeedTestButton")?.addEventListener("click", () => setSpeedTestOpen(true));
-  document.getElementById("speedTestClose")?.addEventListener("click", () => setSpeedTestOpen(false));
-  modal.addEventListener("cancel", (event) => {
-    event.preventDefault();
-    setSpeedTestOpen(false);
-  });
-  modal.addEventListener("close", () => {
-    if (modal.open) return;
-    document.body.classList.remove("speed-test-open");
-    frame.removeAttribute("src");
-    if (speedTestReturnFocus?.isConnected) speedTestReturnFocus.focus({ preventScroll: true });
-    speedTestReturnFocus = null;
-  });
-  modal.addEventListener("click", (event) => {
-    if (event.target !== modal) return;
-    const bounds = modal.getBoundingClientRect();
-    if (event.clientX < bounds.left || event.clientX > bounds.right
-        || event.clientY < bounds.top || event.clientY > bounds.bottom) setSpeedTestOpen(false);
-  });
-  window.addEventListener("message", (event) => {
-    if (event.origin !== window.location.origin || event.source !== frame.contentWindow
-        || event.data?.type !== "watch.me:speed-test-close") return;
-    setSpeedTestOpen(false);
-  });
-}
-
 function setClearAllConfirmationOpen(open, resultId = "seedResult") {
   const modal = document.getElementById("clearAllModal");
   if (!modal) return;
@@ -4164,7 +4116,6 @@ function renderAll() {
 }
 
 function bindEvents() {
-  bindSpeedTestDialog();
   document.querySelectorAll(".nav-item").forEach((item) => {
     item.addEventListener("click", () => switchView(item.dataset.view));
   });

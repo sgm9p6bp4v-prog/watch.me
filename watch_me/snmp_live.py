@@ -385,51 +385,6 @@ async def _get_system(config: SnmpSeedConfig) -> dict[str, Any]:
         _close_engine(engine)
 
 
-class RouteCounterReader:
-    """Read only the Counter64 instances needed by a bounded route test."""
-
-    def __init__(self, config: SnmpSeedConfig):
-        self.config = config
-        self.auth = _auth_data(config)
-        self.engine = SnmpEngine()
-        self.transport = None
-
-    async def read(self, indexes: tuple[int, ...]) -> dict[int, dict]:
-        if not 1 <= len(indexes) <= 24 or any(type(index) is not int or not 1 <= index <= 2147483647 for index in indexes):
-            raise ValueError("Invalid route counter interface indexes")
-        uptime_oid = SYSTEM_OIDS["sys_uptime"]
-        fields = {
-            "in": TABLE_OIDS["if_hc_in_octets"], "out": TABLE_OIDS["if_hc_out_octets"],
-            "discontinuity": TABLE_OIDS["if_counter_discontinuity_time"],
-        }
-        oids = [uptime_oid, *(f"{oid}.{index}" for index in indexes for oid in fields.values())]
-        async with asyncio.timeout(1.0):
-            if self.transport is None:
-                self.transport = await UdpTransportTarget.create((self.config.host, self.config.port), timeout=0.6, retries=0)
-            started = time.monotonic()
-            indication, status, _, binds = await get_cmd(
-                self.engine, self.auth, self.transport, ContextData(),
-                *(ObjectType(ObjectIdentity(oid)) for oid in oids),
-            )
-        if indication or status:
-            return {}
-        sampled = time.monotonic()
-        if sampled - started > 0.5:
-            return {}
-        values = {str(oid): value for oid, value in binds}
-        uptime = _counter(values.get(uptime_oid))
-        result = {}
-        for index in indexes:
-            row = {field: _counter(values.get(f"{oid}.{index}"), 32 if field == "discontinuity" else 64)
-                   for field, oid in fields.items()}
-            if uptime is not None and all(value is not None for value in row.values()):
-                result[index] = dict(row, ts=(started + sampled) / 2, uptime=uptime)
-        return result
-
-    def close(self) -> None:
-        _close_engine(self.engine)
-
-
 class _CollectionRows(dict):
     """Keep walk diagnostics out of row keys and preserve dict-based mocks."""
 

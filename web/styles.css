@@ -756,63 +756,6 @@ body:not(.presentation-mode) .presentation-shell {
   transition: transform 220ms ease;
 }
 
-body.speed-test-open {
-  overflow: hidden;
-}
-
-.speed-test-modal {
-  position: fixed;
-  inset: 40px;
-  width: calc(100% - 80px);
-  height: calc(100% - 80px);
-  height: calc(100dvh - 80px);
-  max-width: none;
-  max-height: none;
-  margin: 0;
-  border: 1px solid #c9ceca;
-  border-radius: 8px;
-  padding: 0;
-  overflow: hidden;
-  color: #181919;
-  background: #f7f8f5;
-}
-
-.speed-test-modal::backdrop {
-  background: transparent;
-}
-
-.speed-test-frame {
-  display: block;
-  width: 100%;
-  height: 100%;
-  border: 0;
-}
-
-.speed-test-close {
-  position: absolute;
-  z-index: 1;
-  top: 12px;
-  right: 12px;
-  display: grid;
-  place-items: center;
-  width: 36px;
-  height: 36px;
-  border: 1px solid #d9ddd6;
-  border-radius: 4px;
-  padding: 0;
-  color: #181919;
-  background: #fff;
-}
-
-.speed-test-close:hover {
-  background: #eef0eb;
-}
-
-.speed-test-close:focus-visible {
-  outline: 2px solid #60959d;
-  outline-offset: 2px;
-}
-
 .dashboard-action-button.is-running {
   color: #b51f12;
 }

@@ -2,9 +2,6 @@ from html.parser import HTMLParser
 from pathlib import Path
 import struct
 
-import pytest
-
-
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -19,10 +16,9 @@ class FaviconParser(HTMLParser):
             self.icons.append(attributes)
 
 
-@pytest.mark.parametrize("page", ["web/index.html", "watch_me/previews/network-test.html"])
-def test_page_uses_square_favicon(page):
+def test_page_uses_square_favicon():
     parser = FaviconParser()
-    parser.feed((ROOT / page).read_text(encoding="utf-8"))
+    parser.feed((ROOT / "web/index.html").read_text(encoding="utf-8"))
     parser.close()
     assert len(parser.icons) == 1
     icon = parser.icons[0]

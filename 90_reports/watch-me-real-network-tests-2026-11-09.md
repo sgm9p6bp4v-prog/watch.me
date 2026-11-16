@@ -1,5 +1,7 @@
 # Real Network Test Verification
 
+Historical report. The feature was retired on 2026-11-16; the UI, API and runner are no longer part of watch.me.
+
 Date: 2026-11-09. Scope: bounded local-origin iperf3 execution, real-data UI and explicitly inferred topology candidates. Implementation checkpoint `87f1fed`; independent-review fixes `ff723fb`.
 
 ## Implemented
@@ -40,4 +42,4 @@ Browser evidence is local under `/private/tmp/watch-me-real-speed-reviewed`, `/p
 - The screenshot with red crosses was not received. Requested exact graphical removals remain pending that input; no crossed-out fields were guessed. Existing controls were retained except that the source is now correctly fixed to this Mac.
 - This work does not close the existing FDB consistency HOLD, certify all physical topology links, or establish that the app is a sole production monitor.
 
-Operational instructions: [Network Tests](../00_infos/runbooks/network-tests.md). Tool reference: [ESnet iperf3 manual](https://software.es.net/iperf/invoking.html).
+Historical tool reference: [ESnet iperf3 manual](https://software.es.net/iperf/invoking.html).

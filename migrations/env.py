@@ -8,7 +8,6 @@ from alembic import context
 from sqlalchemy import engine_from_config, pool
 
 from watch_me.storage import default_database_url, metadata
-from watch_me.network_test import metadata as network_test_metadata
 
 
 config = context.config
@@ -16,7 +15,12 @@ config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-target_metadata = [metadata, network_test_metadata]
+target_metadata = metadata
+
+
+def _include_name(name, type_, _parent_names):
+    # Preserve retired run history when generating future schema revisions.
+    return type_ != "table" or name != "network_test_runs"
 
 
 def _database_url() -> str:
@@ -28,6 +32,7 @@ def run_migrations_offline() -> None:
     context.configure(
         url=_database_url(),
         target_metadata=target_metadata,
+        include_name=_include_name,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
     )
@@ -45,7 +50,7 @@ def run_migrations_online() -> None:
     )
 
     with connectable.connect() as connection:
-        context.configure(connection=connection, target_metadata=target_metadata)
+        context.configure(connection=connection, target_metadata=target_metadata, include_name=_include_name)
         with context.begin_transaction():
             context.run_migrations()
 

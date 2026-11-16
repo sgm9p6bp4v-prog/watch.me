@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>watch.me</title>
     <link rel="icon" type="image/png" sizes="512x512" href="/assets/media/favicon.png?v=watch-me-favicon-2" />
-    <link rel="stylesheet" href="/assets/styles.css?v=dashboard-speed-test-20261109" />
+    <link rel="stylesheet" href="/assets/styles.css?v=dashboard-test-removal-20261116" />
   </head>
   <body class="presentation-mode is-home">
     <div class="presentation-shell" id="presentationShell">
@@ -58,9 +58,6 @@
           </button>
           <button class="dashboard-action-button dashboard-clear-button" id="presentationClearAllButton" type="button">
             <span>Clear All</span>
-          </button>
-          <button class="dashboard-action-button" id="presentationSpeedTestButton" type="button" aria-haspopup="dialog" aria-controls="speedTestModal">
-            <span>Speed test</span>
           </button>
         </div>
         <span class="dashboard-seed-summary" id="presentationSeedSummary">mock mode</span>
@@ -249,16 +246,9 @@
       </div>
     </div>
 
-    <dialog class="speed-test-modal" id="speedTestModal" aria-label="Speed test">
-      <button class="speed-test-close" id="speedTestClose" type="button" aria-label="Close speed test" title="Close speed test" autofocus>
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
-      </button>
-      <iframe class="speed-test-frame" id="speedTestFrame" title="Network speed test" data-src="/preview/network-test?embedded=1"></iframe>
-    </dialog>
-
     <span id="backendState" hidden>Connecting</span>
     <span id="eventStreamState" hidden>WebSocket pending</span>
 
-    <script src="/assets/app.js?v=dashboard-speed-test-20261109" type="module"></script>
+    <script src="/assets/app.js?v=dashboard-test-removal-20261116" type="module"></script>
   </body>
 </html>

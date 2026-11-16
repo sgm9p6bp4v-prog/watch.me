@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+import asyncio
 import importlib.util
+import json
 import os
 from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+from unittest.mock import AsyncMock, patch
 
 import sqlalchemy as sa
 
 from watch_me import storage
+from watch_me.state import WatchMeState
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -58,3 +62,66 @@ def test_launch_and_backup_scripts_never_install_or_download():
         assert "127.0.0.1" in source if name == "run_watch.me.sh" else True
         if name == "run_watch.me.sh":
             assert "--timeout-graceful-shutdown 15" in source
+
+
+def test_retired_speed_test_routes_and_assets_are_not_served(tmp_path, monkeypatch):
+    url = f"sqlite:///{tmp_path / 'monitor.db'}"
+    monkeypatch.setenv("DATABASE_URL", url)
+    monkeypatch.setenv("WATCH_ME_MASTER_KEY", "isolated-startup-test-key")
+    state = WatchMeState(database_url=url, load_history=False)
+    path = ROOT / "watch_me/main.py"
+    spec = importlib.util.spec_from_file_location("watch_me._retired_routes_test", path)
+    module = importlib.util.module_from_spec(spec)
+    with patch("watch_me.state.WatchMeState", return_value=state):
+        spec.loader.exec_module(module)
+    started, stopped = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(module.poller_supervisor, "start", started)
+    monkeypatch.setattr(module.poller_supervisor, "stop", stopped)
+
+    async def request(method, path):
+        messages = []
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message):
+            messages.append(message)
+
+        await module.app({
+            "type": "http", "http_version": "1.1", "method": method, "scheme": "http",
+            "path": path, "query_string": b"", "headers": [],
+        }, receive, send)
+        return messages[0]["status"], b"".join(message.get("body", b"") for message in messages)
+
+    async def verify():
+        await module.startup()
+        try:
+            started.assert_awaited_once()
+            status, body = await request("GET", "/api/health")
+            assert status == 200 and json.loads(body)["status"] == "ok"
+            status, body = await request("GET", "/")
+            assert status == 200
+            assert b"presentationSpeedTestButton" not in body
+            assert b"speedTestModal" not in body
+            assert b"presentationDashboardCards" in body
+            for path in ("/preview/network-test", "/assets/network-test.js",
+                         "/assets/media/network-test-macbook-v1.png",
+                         "/api/network-tests", "/api/network-tests/config", "/api/network-tests/path",
+                         "/api/network-tests/old-test"):
+                assert (await request("GET", path))[0] == 404
+            assert (await request("POST", "/api/network-tests"))[0] == 404
+            assert (await request("POST", "/api/network-tests/old-test/cancel"))[0] == 404
+        finally:
+            await module.shutdown()
+        stopped.assert_awaited_once()
+
+    try:
+        # Startup must leave the old history intact, without using it.
+        with state.store.engine.begin() as conn:
+            conn.exec_driver_sql("CREATE TABLE network_test_runs (id TEXT PRIMARY KEY, payload TEXT)")
+            conn.exec_driver_sql("INSERT INTO network_test_runs VALUES ('old-test', '{}')")
+        asyncio.run(verify())
+        with state.store.engine.connect() as conn:
+            assert conn.exec_driver_sql("SELECT id FROM network_test_runs").scalar_one() == "old-test"
+    finally:
+        state.store.engine.dispose()
