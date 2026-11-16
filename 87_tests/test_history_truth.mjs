@@ -622,33 +622,39 @@ test("operational tiles show partial/missing/stale data and overdue collection, 
   h.elements.set("dashboardOpsGrid", new h.Element());
   h.state.snapshot.operational_summary = {
     poll_health: { status: "ok", poller_alive: true, progress_overdue: true, collection_stale: true, last_run: { status: "running" } },
+    topology_evidence: { total_links: 11, score: 9, status: "mixed" },
     latest_data: { status: "partial", interfaces_total: 10, missing_interfaces: 2, stale_interfaces: 3, latest_sample_age_seconds: 5 },
     problems: []
   };
   h.context.renderDashboardOps();
   let html = h.elements.get("dashboardOpsGrid").innerHTML;
-  assert.match(html, /ops-tile down[\s\S]*?<strong>progress overdue<\/strong>/);
+  assert.deepEqual([...html.matchAll(/<article class="ops-tile" data-tone="([^"]+)">/g)].map((match) => match[1]),
+    ["neutral", "orange", "teal", "black"]);
+  assert.equal([...html.matchAll(/data-status=/g)].length, 4);
+  assert.match(html, /<strong class="ops-result" data-status="down">progress overdue<\/strong>/);
+  assert.match(html, /<strong class="ops-result" data-status="warning">9%<\/strong>/);
   assert.match(html, /10 interfaces \/ 2 missing \/ 3 stale/);
   assert.match(html, /collection stale/);
-  assert.doesNotMatch(html, /<strong>running<\/strong>|<strong>Clear<\/strong>/);
+  assert.doesNotMatch(html, />running<\/strong>|<strong>Clear<\/strong>|ops-problem-dot/);
   h.state.snapshot.operational_summary.poll_health.progress_overdue = false;
   h.context.renderDashboardOps();
   html = h.elements.get("dashboardOpsGrid").innerHTML;
-  assert.match(html, /ops-tile warning[\s\S]*?<strong>collection stale<\/strong>/);
-  for (const status of ["partial", "unknown", "stale", "fresh"]) {
+  assert.match(html, /<strong class="ops-result" data-status="warning">collection stale<\/strong>/);
+  for (const [status, tone] of [["partial", "warning"], ["unknown", "neutral"], ["stale", "warning"], ["fresh", "ok"]]) {
     Object.assign(h.state.snapshot.operational_summary.latest_data, { status, missing_interfaces: 0, stale_interfaces: 0 });
     h.context.renderDashboardOps();
-    assert.match(h.elements.get("dashboardOpsGrid").innerHTML, new RegExp(`<strong>${status}</strong>`));
+    const result = '<strong class="ops-result" data-status="' + tone + '">' + status + "</strong>";
+    assert.ok(h.elements.get("dashboardOpsGrid").innerHTML.includes(result));
   }
   Object.assign(h.state.snapshot.operational_summary.latest_data, { status: "fresh", missing_interfaces: 1 });
   h.context.renderDashboardOps();
-  assert.match(h.elements.get("dashboardOpsGrid").innerHTML, /<strong>partial<\/strong>/);
+  assert.match(h.elements.get("dashboardOpsGrid").innerHTML, /<strong class="ops-result" data-status="warning">partial<\/strong>/);
   h.state.snapshot.operational_summary = {};
   h.context.renderDashboardOps();
   html = h.elements.get("dashboardOpsGrid").innerHTML;
   assert.match(html, /Sample age unknown/);
   assert.match(html, /unknown interfaces \/ unknown missing \/ unknown stale/);
-  assert.doesNotMatch(html, /<strong>offline<\/strong>|<strong>Clear<\/strong>/);
+  assert.doesNotMatch(html, />offline<\/strong>|<strong>Clear<\/strong>/);
 });
 
 test("threshold settings and in-app alert details use per-second rate keys, never lifetime counter values", () => {
@@ -842,7 +848,9 @@ test("isolated browser fixture verifies truthful monitor/history/operational vie
   settings: { polling: {}, security: {}, thresholds: { interface_error_rate: 0.5, interface_discard_rate: 2 } },
   operational_summary: {
     poll_health: { status: "ok", poller_alive: true, auto_poll: true, interval_seconds: 30, progress_overdue: true, collection_stale: true, last_run: { status: "running", successes: 0, failures: 1 } },
-    latest_data: { status: "partial", interfaces_total: 10, missing_interfaces: 2, stale_interfaces: 3, latest_sample_age_seconds: 5 }, problems: []
+    topology_evidence: { total_links: 11, score: 9, status: "mixed" },
+    latest_data: { status: "partial", interfaces_total: 10, missing_interfaces: 2, stale_interfaces: 3, latest_sample_age_seconds: 5 },
+    problems: [{ severity: "critical", title: "Poll collection stalled", detail: "The worker is alive but has exceeded its collection deadline." }]
   } };
   const payload = { device, window_seconds: 3600, interfaces };
   const fixtureSource = source.slice(0, source.lastIndexOf("\nselectPatternBreakImage();"))
@@ -923,11 +931,12 @@ test("isolated browser fixture verifies truthful monitor/history/operational vie
       assert.deepEqual(history.overflowing, [], name);
       assert.ok(history.grid.width > 0 && history.grid.height > 0, name);
       await page.evaluate(() => { window.frontendFixture.setHistoryOverlayOpen(false, false); window.frontendFixture.switchView("dashboard", "auto"); });
+      await page.mouse.move(0, 0);
       await page.waitForFunction(() => [...document.querySelectorAll(".dashboard-card-icon")].every((image) => image.complete && image.naturalWidth > 0));
       await page.screenshot({ path: join(output, `dashboard-${name}.png`), animations: "disabled" });
       const operational = await page.locator("#dashboardOpsGrid").evaluate((target) => ({
         text: target.textContent,
-        overflowing: [...target.querySelectorAll(".ops-tile, .ops-tile > strong, .ops-tile > small, .ops-tile > em")].filter((node) => node.scrollWidth > node.clientWidth + 1).map((node) => node.className || node.tagName)
+        overflowing: [...target.querySelectorAll(".ops-tile, .ops-tile-content, .ops-tile-content > *")].filter((node) => node.scrollWidth > node.clientWidth + 1).map((node) => node.className || node.tagName)
       }));
       assert.match(operational.text, /progress overdue/);
       assert.match(operational.text, /10 interfaces \/ 2 missing \/ 3 stale/);
@@ -946,10 +955,32 @@ test("isolated browser fixture verifies truthful monitor/history/operational vie
               && Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y) > 1) overlaps.push([a.name, b.name]);
           }
         }
-        return { bands, overlaps, assetsRendered: [...section.querySelectorAll("img")].every((image) => image.complete && image.naturalWidth > 0) };
+        const cardMetrics = (node) => {
+          const { x, width } = node.getBoundingClientRect();
+          const card = getComputedStyle(node);
+          const title = getComputedStyle(node.querySelector(".dashboard-card-title"));
+          return { x, width, background: card.backgroundColor, color: card.color, titleColor: title.color, font: title.fontFamily, weight: title.fontWeight };
+        };
+        const upper = [...section.querySelectorAll(".ops-tile")].map((node) => {
+          const result = node.querySelector(".ops-result");
+          return { ...cardMetrics(node), status: result.dataset.status, resultColor: getComputedStyle(result).color, metaColor: getComputedStyle(result.nextElementSibling).color };
+        });
+        const lower = [...section.querySelectorAll(".dashboard-card")].map(cardMetrics);
+        return { bands, overlaps, upper, lower, assetsRendered: [...section.querySelectorAll("img")].every((image) => image.complete && image.naturalWidth > 0) };
       });
       assert.deepEqual(layout.overlaps, [], name);
       assert.equal(layout.assetsRendered, true, name);
+      assert.deepEqual(layout.upper.map((card) => card.background), layout.lower.map((card) => card.background).reverse(), name);
+      assert.deepEqual(layout.upper.map((card) => card.status), ["down", "warning", "warning", "down"], name);
+      layout.upper.forEach((card, index) => {
+        const lower = layout.lower[index];
+        assert.ok(Math.abs(card.x - lower.x) < 1 && Math.abs(card.width - lower.width) < 1, name);
+        assert.equal(card.font, lower.font, name);
+        assert.equal(card.weight, lower.weight, name);
+        assert.equal(card.titleColor, card.color, name);
+        assert.equal(card.metaColor, card.color, name);
+        assert.notEqual(card.resultColor, card.color, name);
+      });
       viewports.push({ name, width, height, history, operational, layout });
     }
     await page.setViewportSize({ width: 1440, height: 1000 });

@@ -270,9 +270,10 @@ function updatePresentationProgress() {
   setPresentationStyle(parts.particles, "opacity", particleOpacity.toFixed(4));
   updateParticleVisibility(particleOpacity > 0.001 && !document.hidden);
   setPresentationStyle(parts.patternBreak, "transform", `translate3d(0, ${patternOffset.toFixed(1)}px, 0) scale(1.06)`);
-  for (const element of [parts.actions, parts.summary, parts.ops]) {
+  for (const element of [parts.actions, parts.summary]) {
     move(element, dashboardProgress, (1 - dashboardProgress) * -86);
   }
+  move(parts.ops, dashboardProgress);
   move(parts.cards, dashboardProgress, 0, (1 - dashboardProgress) * 92);
   move(parts.deviceHeader, devicesProgress, 0, (1 - devicesProgress) * 28);
   move(parts.deviceToggle, devicesProgress, 0, (1 - devicesProgress) * 28);
@@ -773,23 +774,22 @@ function getOperationalSummary() {
 function operationalTone(status) {
   if (["ok", "fresh", "strong", "succeeded"].includes(status)) return "ok";
   if (["warning", "stale", "mixed", "partial", "collection_stale"].includes(status)) return "warning";
-  if (["down", "failed", "progress_overdue"].includes(status)) return "down";
+  if (["critical", "down", "failed", "progress_overdue"].includes(status)) return "down";
   return "neutral";
 }
 
 function renderProblemRows(problems) {
   if (!Array.isArray(problems)) {
-    return `<li><span class="ops-problem-dot"></span><strong>Unknown</strong><small>Operational status unavailable</small></li>`;
+    return `<li><strong>Unknown</strong><small>Operational status unavailable</small></li>`;
   }
   if (!problems?.length) {
-    return `<li><span class="ops-problem-dot ok"></span><strong>Clear</strong><small>No open operational issue</small></li>`;
+    return `<li><strong>Clear</strong><small>No open operational issue</small></li>`;
   }
   return problems
     .slice(0, 3)
     .map(
       (problem) => `
         <li>
-          <span class="ops-problem-dot ${escapeHtml(problem.severity || "info")}"></span>
           <strong>${escapeHtml(problem.title || "Problem")}</strong>
           <small>${escapeHtml(problem.detail || "")}</small>
         </li>
@@ -824,6 +824,7 @@ function renderDashboardOps() {
   const tiles = [
     {
       label: "Poll Health",
+      tone: "neutral",
       value: pollStatus,
       status: pollTone,
       meta: `${poll.auto_poll ? `auto ${poll.interval_seconds || 30}s` : "manual"} / ${poll.poller_status || "unknown"}`,
@@ -831,6 +832,7 @@ function renderDashboardOps() {
     },
     {
       label: "Topology Evidence",
+      tone: "orange",
       value: topology.total_links ? `${topology.score || 0}%` : "n/a",
       status: topologyStatus,
       meta: `${topology.confirmed_links || 0} confirmed / ${topology.pending_links || 0} pending`,
@@ -838,6 +840,7 @@ function renderDashboardOps() {
     },
     {
       label: "Latest Data",
+      tone: "teal",
       value: latestStatus,
       status: latestStatus,
       meta: historyNumber(latest.latest_sample_age_seconds) === null ? "Sample age unknown" : `newest sample ${formatAge(latest.latest_sample_age_seconds)} ago`,
@@ -845,6 +848,7 @@ function renderDashboardOps() {
     },
     {
       label: "Problems",
+      tone: "black",
       value: problems ? String(problems.length) : "unknown",
       status: problemStatus,
       meta: `${problems?.[0]?.title || (problemStatus === "warning" ? "check poll/data status" : problems ? "no open problems" : "status unavailable")}${excluded ? ` / ${excluded} excluded alerts` : ""}`,
@@ -856,11 +860,13 @@ function renderDashboardOps() {
   target.innerHTML = tiles
     .map(
       (tile) => `
-        <article class="ops-tile ${operationalTone(tile.status)}">
-          <span>${escapeHtml(tile.label)}</span>
-          <strong>${escapeHtml(tile.value)}</strong>
-          <small>${escapeHtml(tile.meta)}</small>
-          ${tile.detailHtml || `<em>${escapeHtml(tile.detail || "")}</em>`}
+        <article class="ops-tile" data-tone="${tile.tone}">
+          <div class="ops-tile-content">
+            <h3 class="dashboard-card-title">${escapeHtml(tile.label)}</h3>
+            <strong class="ops-result" data-status="${operationalTone(tile.status)}">${escapeHtml(tile.value)}</strong>
+            <small>${escapeHtml(tile.meta)}</small>
+            ${tile.detailHtml || `<em>${escapeHtml(tile.detail || "")}</em>`}
+          </div>
         </article>
       `
     )
@@ -1117,8 +1123,6 @@ function renderPresentationDashboard() {
       value: `${up} / ${managed.length}`,
       foot: `${warning} warning, ${down} down`,
       icon: "/assets/media/intelligent-iteration-icon.svg",
-      bg: "#0c0c0c",
-      fg: "#e9e9e9",
       detail: renderDashboardDeviceDetail()
     },
     {
@@ -1126,9 +1130,7 @@ function renderPresentationDashboard() {
       title: "LLDP<br>Links",
       value: appState.snapshot.links.length,
       foot: `${pendingLinks} pending`,
-      icon: "/assets/media/financial-support-icon.svg",
-      bg: "#66a3ad",
-      fg: "#080808"
+      icon: "/assets/media/financial-support-icon.svg"
     },
     {
       tone: "orange",
@@ -1136,8 +1138,6 @@ function renderPresentationDashboard() {
       value: counts.active,
       foot: `${counts.acknowledged} acknowledged / ${counts.excluded} excluded`,
       icon: "/assets/media/full-stack-support-icon.svg",
-      bg: "#f36b42",
-      fg: "#080808",
       detail: renderDashboardAlertDetail()
     },
     {
@@ -1146,8 +1146,6 @@ function renderPresentationDashboard() {
       value: "WS",
       foot: streamState,
       icon: "/assets/media/exponential-foresight-icon.svg",
-      bg: "#e8e8e8",
-      fg: "#080808",
       detail: renderDashboardEventDetail()
     }
   ];
@@ -1159,7 +1157,6 @@ function renderPresentationDashboard() {
           class="dashboard-card${card.tone === activeTone ? " is-interacting" : ""}"
           data-tone="${card.tone}"
           data-reveal="${card.tone === activeTone ? activeReveal : 0}"
-          style="--card-bg:${card.bg};--card-fg:${card.fg};"
         >
           <div class="dashboard-card-summary">
             <h3 class="dashboard-card-title">${card.title}</h3>
