@@ -15,7 +15,7 @@ import sqlalchemy as sa
 import pytest
 
 from watch_me import storage
-from watch_me.alert_email import send_pending_alert_emails
+from watch_me.alert_email import configured_mailpit_host, send_pending_alert_emails, send_test_alert
 from watch_me.state import WatchMeState
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -95,7 +95,7 @@ def test_critical_alert_emails_filter_retry_deduplicate_and_allow_new_episodes(t
         smtp.send_message.side_effect = [None, smtplib.SMTPServerDisconnected]
         with pytest.raises(smtplib.SMTPServerDisconnected):
             send_pending_alert_emails(engine, lambda: False)
-        connect.assert_called_once_with("127.0.0.1", 1025, local_hostname="[127.0.0.1]", timeout=3)
+        connect.assert_called_once_with("127.0.0.1", 1025, local_hostname="watchme.localhost", timeout=3)
         first, second = [call.args[0] for call in smtp.send_message.call_args_list]
         assert first["From"] == "monitor@watch.me"
         assert first["To"] == "operator@watch.me"
@@ -116,6 +116,33 @@ def test_critical_alert_emails_filter_retry_deduplicate_and_allow_new_episodes(t
         assert send_pending_alert_emails(engine, lambda: True) == 0
         assert send_pending_alert_emails(engine, lambda: False) == 1
         assert smtp.send_message.call_args.args[0]["Message-ID"] != first["Message-ID"]
+
+
+def test_mailpit_synthetic_alert_uses_configured_lan_host_and_is_labeled(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'must-not-be-created.db'}")
+    monkeypatch.delenv("WATCH_ME_MAILPIT_HOST", raising=False)
+    assert configured_mailpit_host() == "127.0.0.1"
+    monkeypatch.setenv("WATCH_ME_MAILPIT_HOST", "192.168.0.11")
+    with patch("watch_me.alert_email.smtplib.SMTP") as connect:
+        assert send_test_alert(configured_mailpit_host()) == 1
+        connect.assert_called_once_with("192.168.0.11", 1025, local_hostname="watchme.localhost", timeout=3)
+        smtp = connect.return_value
+        smtp.send_message.assert_called_once()
+        message = smtp.send_message.call_args.args[0]
+        assert message["From"] == "monitor@watch.me"
+        assert message["To"] == "operator@watch.me"
+        assert message["Subject"] == "[watch.me] Critical: TEST - Synthetic SMTP alert"
+        assert "No real device was affected" in message.get_content()
+        smtp.close.assert_called_once()
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("host", ["", "mail.example.com", "8.8.8.8", "192.0.2.1", "192.168.0.11:1025"])
+def test_mailpit_host_configuration_rejects_non_lan_targets(monkeypatch, host):
+    monkeypatch.setenv("WATCH_ME_MAILPIT_HOST", host)
+    with pytest.raises(ValueError, match="private IPv4"):
+        configured_mailpit_host()
 
 
 def test_retired_test_routes_and_assets_are_not_served(tmp_path, monkeypatch):

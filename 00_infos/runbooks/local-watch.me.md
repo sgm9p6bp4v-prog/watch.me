@@ -68,6 +68,26 @@ Nach einem SMTP-Fehler bleiben noch offene und beobachtete Alarme fuer den naech
 Versuch berechtigt. Ohne die Umgebungsvariable bleibt der Versand aus.
 Das ist kein externer Mailversand.
 
+Fuer Mailpit auf einem anderen Rechner der isolierten LAN kann
+`WATCH_ME_MAILPIT_HOST` auf dessen private IPv4-Adresse gesetzt werden. SMTP
+bleibt auf Port `1025`. Der synthetische Test benutzt den normalen Versandweg,
+aber keine Live-Datenbank und keine echten Alarme:
+
+```bash
+WATCH_ME_MAILPIT_HOST=192.168.0.11 .venv/bin/python -m watch_me.alert_email --test
+```
+
+Erst nach der Kontrolle im Windows-Posteingang den automatischen Versand auf
+das Ziel umstellen:
+
+```bash
+WATCH_ME_MAILPIT_ALERTS=1 WATCH_ME_MAILPIT_HOST=192.168.0.11 ./scripts/run_watch.me.sh
+```
+
+Der Zielwechsel sendet keine bereits bestaetigten Alarmepisoden erneut. Fuer
+diesen unverschluesselten LAN-Test den Windows-SMTP-Port nur fuer die Adresse
+des watch.me-Macs freigeben; die Mailpit-Weboberflaeche kann lokal bleiben.
+
 ## State und Security
 
 - Operative Persistenz: SQLite `data/watch.me.db`, inklusive WAL/SHM waehrend

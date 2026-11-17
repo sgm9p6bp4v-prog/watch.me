@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from pathlib import Path
 from typing import Any
@@ -11,7 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, StrictBool
 
-from .alert_email import run_alert_email_worker
+from .alert_email import configured_mailpit_host, run_alert_email_worker
 from .poller_service import PollerSupervisor
 from .polling import (
     load_seed_configs,
@@ -131,9 +132,14 @@ async def startup() -> None:
     load_persisted_seed_configs()
     await poller_supervisor.start()
     if os.getenv("WATCH_ME_MAILPIT_ALERTS") == "1" and state.store and alert_email_task is None:
+        try:
+            host = configured_mailpit_host()
+        except ValueError as exc:
+            logging.getLogger(__name__).error("Alert email disabled: %s", exc)
+            return
         alert_email_stop.clear()
         alert_email_task = asyncio.create_task(
-            run_alert_email_worker(state.store.engine, ROOT_DIR / "data/watch.me.alert-email.lock", alert_email_stop),
+            run_alert_email_worker(state.store.engine, ROOT_DIR / "data/watch.me.alert-email.lock", alert_email_stop, host),
             name="watch.me Mailpit alerts",
         )
 

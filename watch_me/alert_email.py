@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import argparse
 import asyncio
+from datetime import datetime, timezone
 from email.message import EmailMessage
 from email.utils import formatdate
 from hashlib import sha256
+from ipaddress import IPv4Address, IPv4Network
 import logging
+import os
 from pathlib import Path
 import smtplib
 from typing import Any, Callable
@@ -13,13 +17,28 @@ from sqlalchemy import func, select
 from sqlalchemy.engine import Engine
 
 from .poller_service import poller_lock
-from .storage import alert_email_receipts, alerts, devices
+from .storage import alert_email_receipts, alerts, create_storage_engine, devices, metadata
 
 
 logger = logging.getLogger(__name__)
 MAILPIT_FROM = "monitor@watch.me"
 MAILPIT_TO = "operator@watch.me"
+MAILPIT_LOCAL_HOST = "127.0.0.1"
+MAILPIT_PORT = 1025
+MAILPIT_LAN_NETWORKS = tuple(IPv4Network(network) for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 BATCH_SIZE = 20
+
+
+def configured_mailpit_host() -> str:
+    value = os.getenv("WATCH_ME_MAILPIT_HOST", MAILPIT_LOCAL_HOST).strip()
+    error = "WATCH_ME_MAILPIT_HOST must be 127.0.0.1 or a private IPv4 address."
+    try:
+        address = IPv4Address(value)
+    except ValueError as exc:
+        raise ValueError(error) from exc
+    if str(address) != MAILPIT_LOCAL_HOST and not any(address in network for network in MAILPIT_LAN_NETWORKS):
+        raise ValueError(error)
+    return str(address)
 
 
 def _message(alert: Any) -> EmailMessage:
@@ -39,7 +58,7 @@ def _message(alert: Any) -> EmailMessage:
     return message
 
 
-def send_pending_alert_emails(engine: Engine, should_stop: Callable[[], bool]) -> int:
+def send_pending_alert_emails(engine: Engine, should_stop: Callable[[], bool], host: str = MAILPIT_LOCAL_HOST) -> int:
     sent = select(alert_email_receipts.c.alert_id).where(
         alert_email_receipts.c.alert_id == alerts.c.id,
         alert_email_receipts.c.opened_at == alerts.c.created_at,
@@ -62,7 +81,7 @@ def send_pending_alert_emails(engine: Engine, should_stop: Callable[[], bool]) -
         return 0
 
     accepted = 0
-    smtp = smtplib.SMTP("127.0.0.1", 1025, local_hostname="[127.0.0.1]", timeout=3)
+    smtp = smtplib.SMTP(host, MAILPIT_PORT, local_hostname="watchme.localhost", timeout=3)
     try:
         for alert in pending:
             if should_stop():
@@ -78,17 +97,57 @@ def send_pending_alert_emails(engine: Engine, should_stop: Callable[[], bool]) -
     return accepted
 
 
-async def run_alert_email_worker(engine: Engine, lock_path: Path, stop: asyncio.Event) -> None:
+async def run_alert_email_worker(engine: Engine, lock_path: Path, stop: asyncio.Event, host: str) -> None:
     with poller_lock(lock_path) as acquired:
         if not acquired:
             logger.warning("Another watch.me alert email worker is already running")
             return
         while not stop.is_set():
             try:
-                await asyncio.to_thread(send_pending_alert_emails, engine, stop.is_set)
+                await asyncio.to_thread(send_pending_alert_emails, engine, stop.is_set, host)
             except Exception as exc:
                 logger.warning("Alert email batch did not finish (%s); will retry", type(exc).__name__)
             try:
                 await asyncio.wait_for(stop.wait(), timeout=15)
             except TimeoutError:
                 pass
+
+
+def send_test_alert(host: str) -> int:
+    # Exercise the normal alert-selection and delivery path without touching live data.
+    engine = create_storage_engine("sqlite://")
+    try:
+        metadata.create_all(engine, tables=[devices, alerts, alert_email_receipts])
+        with engine.begin() as conn:
+            conn.execute(alerts.insert().values(
+                id="live-alert-mailpit-test",
+                state="active",
+                severity="critical",
+                title="TEST - Synthetic SMTP alert",
+                created_at=datetime.now(timezone.utc).isoformat(),
+                payload={"quality": "observed", "detail": "This is a synthetic watch.me delivery test. No real device was affected."},
+            ))
+        return send_pending_alert_emails(engine, lambda: False, host)
+    finally:
+        engine.dispose()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Send a synthetic watch.me alert through the normal Mailpit delivery path.")
+    parser.add_argument("--test", action="store_true", required=True, help="Send one synthetic critical alert")
+    parser.parse_args()
+    try:
+        host = configured_mailpit_host()
+    except ValueError as exc:
+        parser.exit(2, f"{exc}\n")
+    try:
+        accepted = send_test_alert(host)
+    except (OSError, smtplib.SMTPException) as exc:
+        parser.exit(1, f"No SMTP confirmation from {host}:{MAILPIT_PORT}: {exc}\n")
+    if accepted != 1:
+        parser.exit(1, "The synthetic test alert was not sent.\n")
+    print(f"Mailpit at {host}:{MAILPIT_PORT} accepted 1 synthetic alert: {MAILPIT_FROM} -> {MAILPIT_TO}")
+
+
+if __name__ == "__main__":
+    main()
