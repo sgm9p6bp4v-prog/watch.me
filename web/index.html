@@ -68,8 +68,14 @@
           <button class="dashboard-action-button dashboard-clear-button" id="presentationClearAllButton" type="button">
             <span>Clear All</span>
           </button>
+          <button class="dashboard-action-button dashboard-seed-button" id="dashboardTestAlertButton" type="button" title="Send a synthetic alert to Mailpit on Windows">
+            <span>Send Test Alert</span>
+          </button>
         </div>
-        <span class="dashboard-seed-summary" id="presentationSeedSummary">mock mode</span>
+        <div class="dashboard-seed-summary">
+          <span id="presentationSeedSummary">mock mode</span>
+          <div class="seed-result" id="dashboardTestAlertStatus" role="status" hidden></div>
+        </div>
 
         <div class="dashboard-card-row" id="presentationDashboardCards"></div>
       </section>
@@ -257,6 +263,6 @@
     <span id="backendState" hidden>Connecting</span>
     <span id="eventStreamState" hidden>WebSocket pending</span>
 
-    <script src="/assets/app.js?v=mailpit-alerts-1" type="module"></script>
+    <script src="/assets/app.js?v=dashboard-test-alert-1" type="module"></script>
   </body>
 </html>

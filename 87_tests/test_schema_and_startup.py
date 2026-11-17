@@ -145,7 +145,7 @@ def test_mailpit_host_configuration_rejects_non_lan_targets(monkeypatch, host):
         configured_mailpit_host()
 
 
-def test_retired_test_routes_and_assets_are_not_served(tmp_path, monkeypatch):
+def test_dashboard_test_alert_is_local_and_retired_routes_are_not_served(tmp_path, monkeypatch):
     url = f"sqlite:///{tmp_path / 'monitor.db'}"
     monkeypatch.setenv("DATABASE_URL", url)
     monkeypatch.setenv("WATCH_ME_MASTER_KEY", "isolated-startup-test-key")
@@ -159,8 +159,11 @@ def test_retired_test_routes_and_assets_are_not_served(tmp_path, monkeypatch):
     monkeypatch.setattr(module.poller_supervisor, "start", started)
     monkeypatch.setattr(module.poller_supervisor, "stop", stopped)
 
-    async def request(method, path):
+    async def request(method, path, *, client="127.0.0.1", host="127.0.0.1:5173", origin=None):
         messages = []
+        headers = [(b"host", host.encode())]
+        if origin is not None:
+            headers.append((b"origin", origin.encode()))
 
         async def receive():
             return {"type": "http.request", "body": b"", "more_body": False}
@@ -170,7 +173,7 @@ def test_retired_test_routes_and_assets_are_not_served(tmp_path, monkeypatch):
 
         await module.app({
             "type": "http", "http_version": "1.1", "method": method, "scheme": "http",
-            "path": path, "query_string": b"", "headers": [],
+            "path": path, "query_string": b"", "headers": headers, "client": (client, 1234),
         }, receive, send)
         return messages[0]["status"], b"".join(message.get("body", b"") for message in messages)
 
@@ -184,6 +187,7 @@ def test_retired_test_routes_and_assets_are_not_served(tmp_path, monkeypatch):
             assert status == 200
             assert b"presentationSpeedTestButton" not in body
             assert b"dashboardTestEmailButton" not in body
+            assert b"dashboardTestAlertButton" in body
             assert b"speedTestModal" not in body
             assert b"presentationDashboardCards" in body
             for path in ("/preview/network-test", "/assets/network-test.js",
@@ -194,6 +198,24 @@ def test_retired_test_routes_and_assets_are_not_served(tmp_path, monkeypatch):
             assert (await request("POST", "/api/network-tests"))[0] == 404
             assert (await request("POST", "/api/network-tests/old-test/cancel"))[0] == 404
             assert (await request("POST", "/api/notifications/test-email"))[0] == 404
+
+            alert_path = "/api/notifications/test-alert"
+            with patch.object(module, "send_test_alert", return_value=1) as send_test:
+                assert (await request("POST", alert_path, client="192.0.2.3"))[0] == 403
+                assert (await request("POST", alert_path, origin="http://other.test"))[0] == 403
+                assert (await request("POST", alert_path, host="other.test"))[0] == 403
+                async with module.test_alert_lock:
+                    assert (await request("POST", alert_path))[0] == 409
+                send_test.assert_not_called()
+                status, body = await request("POST", alert_path, origin="http://127.0.0.1:5173")
+                assert status == 200
+                assert json.loads(body) == {"status": "accepted", "host": "192.168.0.11", "port": 1025}
+                send_test.assert_called_once_with("192.168.0.11")
+                send_test.side_effect = TimeoutError
+                status, body = await request("POST", alert_path)
+                assert status == 504 and "192.168.0.11:1025" in json.loads(body)["detail"]
+                send_test.side_effect = ConnectionRefusedError
+                assert (await request("POST", alert_path))[0] == 503
         finally:
             await module.shutdown()
         stopped.assert_awaited_once()

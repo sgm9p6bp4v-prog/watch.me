@@ -118,7 +118,7 @@ const presentationParts = {
   evidence: document.getElementById("topologyEvidencePanel"),
   patternBreak: document.querySelector(".pattern-break img"),
   actions: document.querySelector(".dashboard-action-row"),
-  summary: document.getElementById("presentationSeedSummary"),
+  summary: document.querySelector(".dashboard-seed-summary"),
   cards: document.getElementById("presentationDashboardCards"),
   deviceHeader: document.querySelector(".devices-showcase-header"),
   deviceToggle: document.querySelector(".devices-monitor-tools"),
@@ -3954,6 +3954,30 @@ async function confirmClearLiveInventory() {
   }
 }
 
+async function sendDashboardTestAlert(event) {
+  const button = event.currentTarget;
+  const status = document.getElementById("dashboardTestAlertStatus");
+  if (!status || button.disabled) return;
+  button.disabled = true;
+  status.hidden = false;
+  status.className = "seed-result";
+  status.textContent = "Sending test alert to Windows...";
+  try {
+    const response = await fetch("/api/notifications/test-alert", { method: "POST" });
+    const result = await response.json().catch(() => null);
+    if (!response.ok || result?.status !== "accepted") {
+      throw new Error(result?.detail || "No delivery confirmation. Check the Mailpit inbox before retrying.");
+    }
+    status.className = "seed-result success";
+    status.textContent = `Test alert accepted by Mailpit on Windows (${result.host}:${result.port}).`;
+  } catch (error) {
+    status.className = "seed-result error";
+    status.textContent = `Test alert failed: ${error.message}`;
+  } finally {
+    button.disabled = false;
+  }
+}
+
 async function submitSeed(event) {
   event.preventDefault();
   const resultEl = document.getElementById("seedResult");
@@ -4145,6 +4169,7 @@ function bindEvents() {
   document.getElementById("historyBackButton")?.addEventListener("click", () => setHistoryOverlayOpen(false));
   document.getElementById("presentationSetupButton")?.addEventListener("click", () => setLiveSetupOpen(true));
   document.getElementById("presentationClearAllButton")?.addEventListener("click", () => setClearAllConfirmationOpen(true));
+  document.getElementById("dashboardTestAlertButton")?.addEventListener("click", sendDashboardTestAlert);
   document.getElementById("liveSetupClose")?.addEventListener("click", () => setLiveSetupOpen(false));
   document.getElementById("liveSetupBackdrop")?.addEventListener("click", () => setLiveSetupOpen(false));
   document.getElementById("presentationClearLiveButton")?.addEventListener("click", () => setClearAllConfirmationOpen(true, "presentationSeedResult"));

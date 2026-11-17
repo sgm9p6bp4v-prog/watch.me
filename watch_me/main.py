@@ -4,15 +4,16 @@ import asyncio
 import logging
 import os
 from pathlib import Path
+import smtplib
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, StrictBool
 
-from .alert_email import configured_mailpit_host, run_alert_email_worker
+from .alert_email import MAILPIT_PORT, configured_mailpit_host, run_alert_email_worker, send_test_alert
 from .poller_service import PollerSupervisor
 from .polling import (
     load_seed_configs,
@@ -34,6 +35,7 @@ STATE_PATH = ROOT_DIR / "data" / "watch.me_state.json"
 if not STATE_PATH.exists() and (ROOT_DIR / "data" / "netwatch_state.json").exists():
     STATE_PATH = ROOT_DIR / "data" / "netwatch_state.json"
 DATABASE_URL = default_database_url(ROOT_DIR)
+TEST_MAILPIT_HOST = "192.168.0.11"
 
 app = FastAPI(title="watch.me", version="0.1.0")
 state = WatchMeState(STATE_PATH, DATABASE_URL, load_history=False)
@@ -43,6 +45,7 @@ seed_configs: dict[str, SnmpSeedConfig] = {}
 poll_lock = asyncio.Lock()
 alert_email_stop = asyncio.Event()
 alert_email_task: asyncio.Task[None] | None = None
+test_alert_lock = asyncio.Lock()
 
 
 @app.exception_handler(ConcurrentStateError)
@@ -186,6 +189,32 @@ async def poll_runs(response: Response) -> dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
     state.reload()
     return {"poll_runs": state.poll_runs}
+
+
+@app.post("/api/notifications/test-alert")
+async def send_dashboard_test_alert(request: Request) -> dict[str, str | int]:
+    loopback = {"127.0.0.1", "::1"}
+    origin = f"{request.url.scheme}://{request.url.netloc}"
+    if (request.client is None or request.client.host not in loopback
+            or request.url.hostname not in loopback | {"localhost"}
+            or request.headers.get("origin") not in {None, origin}):
+        raise HTTPException(status_code=403, detail="The test alert is only available from this Mac.")
+    if test_alert_lock.locked():
+        raise HTTPException(status_code=409, detail="A test alert is already being sent.")
+
+    target = f"{TEST_MAILPIT_HOST}:{MAILPIT_PORT}"
+    async with test_alert_lock:
+        try:
+            accepted = await asyncio.to_thread(send_test_alert, TEST_MAILPIT_HOST)
+        except ConnectionRefusedError as exc:
+            raise HTTPException(status_code=503, detail=f"Windows refused the connection on {target}. Check that Mailpit is listening.") from exc
+        except TimeoutError as exc:
+            raise HTTPException(status_code=504, detail=f"No SMTP confirmation from Windows ({target}). Check the LAN and the Mailpit inbox before retrying.") from exc
+        except (OSError, smtplib.SMTPException) as exc:
+            raise HTTPException(status_code=502, detail=f"Could not confirm delivery to Windows ({target}). Check the Mailpit inbox before retrying.") from exc
+    if accepted != 1:
+        raise HTTPException(status_code=502, detail="No test alert was accepted.")
+    return {"status": "accepted", "host": TEST_MAILPIT_HOST, "port": MAILPIT_PORT}
 
 
 @app.get("/api/devices/{device_id}/history")
