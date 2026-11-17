@@ -162,6 +162,14 @@ alerts = Table(
     Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
 )
 
+alert_email_receipts = Table(
+    "alert_email_receipts",
+    metadata,
+    Column("alert_id", String(260), primary_key=True),
+    Column("opened_at", String(80), primary_key=True),
+    Column("accepted_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+)
+
 events = Table(
     "events",
     metadata,

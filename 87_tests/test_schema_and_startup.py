@@ -5,14 +5,17 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import smtplib
 import sqlite3
 import subprocess
 import sys
 from unittest.mock import AsyncMock, patch
 
 import sqlalchemy as sa
+import pytest
 
 from watch_me import storage
+from watch_me.alert_email import send_pending_alert_emails
 from watch_me.state import WatchMeState
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -44,7 +47,8 @@ def test_full_migration_chain_and_provenance_downgrade(tmp_path):
     command = [sys.executable, "-m", "alembic", "-c", str(ROOT / "alembic.ini")]
     subprocess.run([*command, "upgrade", "head"], cwd=ROOT, env=env, check=True, capture_output=True)
     with sqlite3.connect(path) as conn:
-        assert conn.execute("select version_num from alembic_version").fetchone()[0] == "0006_network_tests"
+        assert conn.execute("select version_num from alembic_version").fetchone()[0] == "0007_alert_email_receipts"
+        assert conn.execute("select count(*) from alert_email_receipts").fetchone()[0] == 0
         assert conn.execute("select count(*) from network_test_runs").fetchone()[0] == 0
         conn.execute("insert into interface_samples(device_id, interface_id, ts) values ('s', 'i', 1)")
     subprocess.run([*command, "downgrade", "0004_encrypt_seed_credentials"], cwd=ROOT, env=env, check=True, capture_output=True)
@@ -64,62 +68,57 @@ def test_launch_and_backup_scripts_never_install_or_download():
             assert "--timeout-graceful-shutdown 15" in source
 
 
-def test_dashboard_test_email_is_local_and_reports_smtp_errors():
-    spec = importlib.util.spec_from_file_location("watch_me._mailpit_route_test", ROOT / "watch_me/main.py")
-    module = importlib.util.module_from_spec(spec)
-    with patch("watch_me.state.WatchMeState"):
-        spec.loader.exec_module(module)
+def test_critical_alert_emails_filter_retry_deduplicate_and_allow_new_episodes(tmp_path):
+    engine = storage.create_storage_engine(f"sqlite:///{tmp_path / 'mail.db'}")
+    storage.metadata.create_all(engine)
+    opened = "2026-11-17T10:00:00+00:00"
+    rebooted = "2026-11-17T11:00:00+00:00"
 
-    async def request(*, client="127.0.0.1", host="127.0.0.1:5173", origin=None):
-        messages = []
+    def add_alert(conn, kind, *, severity="critical", state="active", quality="observed", suppressed=False):
+        conn.execute(storage.alerts.insert().values(
+            id=kind, severity=severity, state=state, title=f"{kind}\nSecond line", created_at=opened,
+            payload={"quality": quality, "suppressed": suppressed, "detail": "Observed integration-test alert"},
+        ))
 
-        async def receive():
-            return {"type": "http.request", "body": b"", "more_body": False}
+    with engine.begin() as conn:
+        add_alert(conn, "live-alert-a")
+        add_alert(conn, "live-alert-b")
+        add_alert(conn, "live-alert-warning", severity="warning")
+        add_alert(conn, "live-alert-acknowledged", state="acknowledged")
+        add_alert(conn, "live-alert-resolved", state="resolved")
+        add_alert(conn, "live-alert-stale", quality="stale")
+        add_alert(conn, "live-alert-suppressed", suppressed=True)
+        add_alert(conn, "demo-alert")
 
-        async def send(message):
-            messages.append(message)
+    with patch("watch_me.alert_email.smtplib.SMTP") as connect:
+        smtp = connect.return_value
+        smtp.send_message.side_effect = [None, smtplib.SMTPServerDisconnected]
+        with pytest.raises(smtplib.SMTPServerDisconnected):
+            send_pending_alert_emails(engine, lambda: False)
+        connect.assert_called_once_with("127.0.0.1", 1025, local_hostname="[127.0.0.1]", timeout=3)
+        first, second = [call.args[0] for call in smtp.send_message.call_args_list]
+        assert first["From"] == "monitor@watch.me"
+        assert first["To"] == "operator@watch.me"
+        assert first["Subject"] == "[watch.me] Critical: live-alert-a Second line"
+        assert "Observed integration-test alert" in first.get_content()
+        assert first["Message-ID"] != second["Message-ID"]
 
-        headers = [(b"host", host.encode())]
-        if origin:
-            headers.append((b"origin", origin.encode()))
-        await module.app({
-            "type": "http", "http_version": "1.1", "method": "POST", "scheme": "http",
-            "path": "/api/notifications/test-email", "query_string": b"", "headers": headers,
-            "client": (client, 1234), "server": ("127.0.0.1", 5173),
-        }, receive, send)
-        return messages[0]["status"], json.loads(messages[1]["body"])
+        engine.dispose()
+        smtp.send_message.side_effect = None
+        smtp.send_message.reset_mock()
+        assert send_pending_alert_emails(engine, lambda: False) == 1
+        assert smtp.send_message.call_args.args[0]["Message-ID"] == second["Message-ID"]
+        assert send_pending_alert_emails(engine, lambda: False) == 0
+        assert smtp.send_message.call_count == 1
 
-    async def verify():
-        with patch.object(module.smtplib, "SMTP") as smtp:
-            for options in (
-                {"client": "192.0.2.3"},
-                {"origin": "https://other.example.test"},
-                {"host": "other.example.test:5173", "origin": "http://other.example.test:5173"},
-            ):
-                assert (await request(**options))[0] == 403
-            smtp.assert_not_called()
-            async with module.test_email_lock:
-                assert (await request())[0] == 409
-                smtp.assert_not_called()
-            assert await request(origin="http://127.0.0.1:5173") == (200, {"status": "accepted"})
-            smtp.assert_called_once_with("127.0.0.1", 1025, timeout=3)
-            message = smtp.return_value.send_message.call_args.args[0]
-            assert message["From"] == "watchme@example.test"
-            assert message["To"] == "operator@example.test"
-            assert message["Subject"] == "Watch.me - test alert"
-            assert "No real alert was triggered" in message.get_content()
-            smtp.return_value.close.assert_called_once()
-            smtp.side_effect = ConnectionRefusedError
-            assert await request() == (503, {"detail": "Mailpit is not listening on 127.0.0.1:1025."})
-            smtp.side_effect = TimeoutError
-            assert (await request())[0] == 504
-            smtp.side_effect = module.smtplib.SMTPException
-            assert (await request())[0] == 502
-
-    asyncio.run(verify())
+        with engine.begin() as conn:
+            conn.execute(storage.alerts.update().where(storage.alerts.c.id == "live-alert-a").values(created_at=rebooted))
+        assert send_pending_alert_emails(engine, lambda: True) == 0
+        assert send_pending_alert_emails(engine, lambda: False) == 1
+        assert smtp.send_message.call_args.args[0]["Message-ID"] != first["Message-ID"]
 
 
-def test_retired_speed_test_routes_and_assets_are_not_served(tmp_path, monkeypatch):
+def test_retired_test_routes_and_assets_are_not_served(tmp_path, monkeypatch):
     url = f"sqlite:///{tmp_path / 'monitor.db'}"
     monkeypatch.setenv("DATABASE_URL", url)
     monkeypatch.setenv("WATCH_ME_MASTER_KEY", "isolated-startup-test-key")
@@ -157,6 +156,7 @@ def test_retired_speed_test_routes_and_assets_are_not_served(tmp_path, monkeypat
             status, body = await request("GET", "/")
             assert status == 200
             assert b"presentationSpeedTestButton" not in body
+            assert b"dashboardTestEmailButton" not in body
             assert b"speedTestModal" not in body
             assert b"presentationDashboardCards" in body
             for path in ("/preview/network-test", "/assets/network-test.js",
@@ -166,6 +166,7 @@ def test_retired_speed_test_routes_and_assets_are_not_served(tmp_path, monkeypat
                 assert (await request("GET", path))[0] == 404
             assert (await request("POST", "/api/network-tests"))[0] == 404
             assert (await request("POST", "/api/network-tests/old-test/cancel"))[0] == 404
+            assert (await request("POST", "/api/notifications/test-email"))[0] == 404
         finally:
             await module.shutdown()
         stopped.assert_awaited_once()

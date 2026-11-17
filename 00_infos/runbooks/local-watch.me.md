@@ -51,6 +51,23 @@ Ein ausgeschlossener bestehender Vorfall wird als ausgeschlossen aufbewahrt,
 nicht als behoben gemeldet. `Clear All` setzt mit dem Inventar auch diese
 Port-Ausnahmen zurueck. Weitere Abnahmeschritte: `mvp-acceptance.md`.
 
+## Lokaler Mailpit-Testbetrieb
+
+Bei laufendem Mailpit ohne Relay oder Weiterleitung (`127.0.0.1:1025` fuer SMTP)
+kann watch.me optionale Testbenachrichtigungen senden:
+
+```bash
+WATCH_ME_MAILPIT_ALERTS=1 ./scripts/run_watch.me.sh
+```
+
+Nur aktive, beobachtete und nicht ausgeschlossene kritische Live-Alarme werden
+an `operator@watch.me` gesendet, mit Absender `monitor@watch.me`. Bereits offene
+passende Alarme werden beim ersten Start mitgesendet. Die Datenbank speichert
+die SMTP-Bestaetigung pro Alarmepisode; erneutes Polling sendet sie nicht erneut.
+Nach einem SMTP-Fehler bleiben noch offene und beobachtete Alarme fuer den naechsten
+Versuch berechtigt. Ohne die Umgebungsvariable bleibt der Versand aus.
+Das ist kein externer Mailversand.
+
 ## State und Security
 
 - Operative Persistenz: SQLite `data/watch.me.db`, inklusive WAL/SHM waehrend

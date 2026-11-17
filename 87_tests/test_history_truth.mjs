@@ -876,9 +876,6 @@ test("isolated browser fixture verifies truthful monitor/history/operational vie
   const browser = await chromium.launch({ headless: true, executablePath });
   const pageErrors = [];
   const viewports = [];
-  let emailAttempts = 0;
-  let finishFirstEmail;
-  const firstEmail = new Promise((resolve) => { finishFirstEmail = resolve; });
   mkdirSync(output, { recursive: true });
   try {
     const context = await browser.newContext({ serviceWorkers: "block" });
@@ -893,14 +890,6 @@ test("isolated browser fixture verifies truthful monitor/history/operational vie
         contentType: pathname.endsWith(".svg") ? "image/svg+xml" : pathname.endsWith(".png") ? "image/png" : "image/jpeg"
       });
       if (pathname === "/api/snapshot") return route.fulfill({ json: snapshot });
-      if (pathname === "/api/notifications/test-email") {
-        assert.equal(route.request().method(), "POST");
-        if (++emailAttempts === 1) {
-          await firstEmail;
-          return route.fulfill({ status: 503, json: { detail: "Mailpit is not listening on 127.0.0.1:1025." } });
-        }
-        return route.fulfill({ json: { status: "accepted" } });
-      }
       if (pathname === "/api/devices/b/history") return route.fulfill({ json: payload });
       return route.fulfill({ status: 404, body: "Fixture blocks all other resources" });
     });
@@ -988,6 +977,7 @@ test("isolated browser fixture verifies truthful monitor/history/operational vie
       await page.waitForFunction(() => [...document.querySelectorAll(".dashboard-card-icon")].every((image) => image.complete && image.naturalWidth > 0));
       await page.screenshot({ path: join(output, `dashboard-${name}.png`), animations: "disabled" });
       assert.equal(await page.locator("#dashboardOpsGrid").count(), 0);
+      assert.equal(await page.getByRole("button", { name: "Send Test Email" }).count(), 0);
       const statusButton = page.locator("#monitoringStatusButton");
       const statusPanel = page.locator("#monitoringStatusPanel");
       assert.equal(await statusButton.textContent().then((text) => text.trim()), "Poll overdue");
@@ -1068,23 +1058,6 @@ test("isolated browser fixture verifies truthful monitor/history/operational vie
       viewports.push({ name, width, height, history, operational, layout });
     }
     await page.setViewportSize({ width: 1440, height: 1000 });
-    await page.evaluate(() => window.frontendFixture.switchView("dashboard", "auto"));
-    const testEmailButton = page.getByRole("button", { name: "Send Test Email" });
-    const testEmailStatus = page.locator("#dashboardTestEmailStatus");
-    await testEmailButton.click();
-    assert.equal(await testEmailButton.isDisabled(), true);
-    assert.equal(await testEmailStatus.textContent(), "Sending test email...");
-    await page.evaluate(() => window.frontendFixture.loadSnapshot());
-    assert.equal(await testEmailButton.isDisabled(), true, "Snapshot refresh does not interrupt a test email");
-    finishFirstEmail();
-    await page.waitForFunction(() => document.querySelector("#dashboardTestEmailStatus").classList.contains("error"));
-    assert.match(await testEmailStatus.textContent(), /Mailpit is not listening/);
-    assert.equal(await testEmailButton.isEnabled(), true);
-    await testEmailButton.click();
-    await page.waitForFunction(() => document.querySelector("#dashboardTestEmailStatus").classList.contains("success"));
-    assert.equal(await testEmailStatus.textContent(), "Test email accepted by Mailpit.");
-    assert.equal(emailAttempts, 2);
-    await page.screenshot({ path: join(output, "dashboard-test-email.png"), animations: "disabled" });
     const topologyFixture = savedTopologyFixture();
     topologyFixture.devices.push({ id: "smc", name: "SMC", device_type: "media-server", status: "up",
       layout: { x: -600, y: -400, source: "saved-map", locked: false } });
