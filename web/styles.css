@@ -97,13 +97,13 @@ body:not(.presentation-mode) .presentation-shell {
   left: 50%;
   width: min(620px, calc(100vw - 48px));
   min-height: 88px;
-  display: grid;
-  grid-template-columns: 66px minmax(0, 1fr) minmax(0, 1fr) 44px 148px;
+  display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 10px;
   border: 1px solid rgba(8, 8, 8, 0.1);
   border-radius: 999px;
-  padding: 10px 12px 10px 18px;
+  padding: 10px 14px;
   background: rgba(255, 255, 255, 0.94);
   box-shadow: 0 16px 36px rgba(40, 35, 55, 0.08);
   transform: translateX(-50%);
@@ -120,6 +120,7 @@ body:not(.presentation-mode) .presentation-shell {
   align-items: center;
   justify-content: center;
   height: 52px;
+  padding: 0;
   background: transparent;
 }
 
@@ -132,7 +133,7 @@ body:not(.presentation-mode) .presentation-shell {
 
 .landing-link {
   min-height: 52px;
-  padding-inline: 4px;
+  padding-inline: 0;
   color: #070607;
   background: transparent;
   font-size: var(--nav-link-size);
@@ -151,6 +152,7 @@ body:not(.presentation-mode) .presentation-shell {
 }
 
 .landing-cta {
+  width: 148px;
   min-height: 66px;
   border-radius: 999px;
   font-size: 16px;
@@ -163,6 +165,9 @@ body:not(.presentation-mode) .presentation-shell {
   place-items: center;
   width: 44px;
   height: 44px;
+  flex: 0 0 auto;
+  /* Distribute space around the glyph while keeping a 44px hit area. */
+  margin-inline: calc((var(--nav-link-size) - 44px) / 2);
   padding: 0;
   border-radius: 8px;
   background: transparent;
@@ -3027,7 +3032,6 @@ tr.clickable-row:hover {
   .landing-nav {
     width: min(560px, calc(100vw - 28px));
     min-height: 72px;
-    grid-template-columns: 54px minmax(0, 1fr) minmax(0, 1fr) 44px 126px;
     padding: 8px 10px;
   }
 
@@ -3045,6 +3049,7 @@ tr.clickable-row:hover {
   }
 
   .landing-cta {
+    width: 126px;
     min-height: 54px;
     font-size: 14px;
   }
@@ -3148,16 +3153,12 @@ tr.clickable-row:hover {
 
   .landing-nav {
     --nav-link-size: 14px;
-    grid-template-columns: 44px minmax(0, 1fr) minmax(0, 1fr) 44px;
     gap: 4px;
+    padding-inline: 25px;
   }
 
   .landing-cta {
     display: none;
-  }
-
-  .landing-link {
-    padding-inline: 2px;
   }
 
   .landing-copy {

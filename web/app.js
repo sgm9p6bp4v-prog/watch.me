@@ -3170,15 +3170,22 @@ function applyShowcaseZoom() {
 }
 
 function setShowcaseZoom(value, userSet = true) {
-  appState.topologyZoom = clamp(value, TOPOLOGY_MIN_ZOOM, 1.75);
-  if (userSet) appState.topologyZoomUserSet = true;
+  const zoom = clamp(value, TOPOLOGY_MIN_ZOOM, 1.75);
+  if (userSet) {
+    const stage = document.getElementById("showcaseMap");
+    if (stage) {
+      const ratio = Number(zoom.toFixed(3)) / Number(appState.topologyZoom.toFixed(3));
+      const centerX = stage.clientWidth / 2;
+      const centerY = stage.clientHeight / 2;
+      appState.topologyPan = {
+        x: centerX - (centerX - appState.topologyPan.x) * ratio,
+        y: centerY - (centerY - appState.topologyPan.y) * ratio
+      };
+    }
+    appState.topologyZoomUserSet = true;
+  }
+  appState.topologyZoom = zoom;
   applyShowcaseZoom();
-}
-
-function getAppliedShowcaseZoom() {
-  const stage = document.getElementById("showcaseMap");
-  const applied = Number.parseFloat(getComputedStyle(stage).getPropertyValue("--topology-zoom"));
-  return Number.isFinite(applied) ? applied : appState.topologyZoom || 1;
 }
 
 function logicalPointFromClient(event, stageRect, zoom) {
@@ -4108,8 +4115,8 @@ function bindEvents() {
     }
   });
   document.getElementById("runDiscoveryButton")?.addEventListener("click", runDiscovery);
-  document.getElementById("showcaseZoomIn")?.addEventListener("click", () => setShowcaseZoom(getAppliedShowcaseZoom() + 0.14));
-  document.getElementById("showcaseZoomOut")?.addEventListener("click", () => setShowcaseZoom(getAppliedShowcaseZoom() - 0.14));
+  document.getElementById("showcaseZoomIn")?.addEventListener("click", () => setShowcaseZoom(appState.topologyZoom + 0.14));
+  document.getElementById("showcaseZoomOut")?.addEventListener("click", () => setShowcaseZoom(appState.topologyZoom - 0.14));
   document.getElementById("showcaseCleanUp")?.addEventListener("click", cleanUpShowcaseTopology);
   document.getElementById("devicePrevButton")?.addEventListener("click", () => setSelectedDeviceIndex(appState.selectedDeviceIndex - 1));
   document.getElementById("deviceNextButton")?.addEventListener("click", () => setSelectedDeviceIndex(appState.selectedDeviceIndex + 1));
@@ -4191,6 +4198,18 @@ function bindEvents() {
     }
   });
   window.addEventListener("keydown", (event) => {
+    if ((event.key === "ArrowLeft" || event.key === "ArrowRight")
+      && appState.selectedView === "devices" && appState.monitorViewMode === "carousel"
+      && !event.defaultPrevented && !event.isComposing
+      && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey
+      && !appState.historyOverlayOpen && !appState.deviceCarouselDrag && monitoringPanel?.hidden !== false
+      && document.getElementById("clearAllModal")?.hidden !== false
+      && document.getElementById("liveSetupModal")?.hidden !== false) {
+      const target = event.target;
+      if (target instanceof Element && (target.isContentEditable || target.closest("input, textarea, select, [role='textbox']"))) return;
+      event.preventDefault();
+      setSelectedDeviceIndex(appState.selectedDeviceIndex + (event.key === "ArrowRight" ? 1 : -1));
+    }
     if (["ArrowDown", "ArrowUp", "PageDown", "PageUp", "Home", "End", " "].includes(event.key)) {
       cancelPresentationScroll();
     }

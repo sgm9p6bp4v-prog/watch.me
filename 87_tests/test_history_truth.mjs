@@ -935,6 +935,30 @@ test("isolated browser fixture verifies truthful monitor/history/operational vie
     assert.match(interaction.monitor, /Switch-port aggregate \/ NOT individual endpoint traffic/);
     assert.match(interaction.monitor, /RX 200 Mbps \/ TX 300 Mbps/);
     assert.match(interaction.monitor, /Error \/ discard rateunknownunknown/);
+
+    await page.evaluate(() => {
+      window.frontendFixture.switchView("devices", "auto");
+      document.activeElement.blur();
+    });
+    const selectedDevice = () => page.evaluate(() => window.frontendFixture.appState.selectedDeviceId);
+    await page.keyboard.press("ArrowRight");
+    assert.equal(await selectedDevice(), "b");
+    await page.keyboard.press("ArrowRight");
+    assert.equal(await selectedDevice(), "b", "The filtered carousel does not wrap");
+    await page.keyboard.press("ArrowLeft");
+    assert.equal(await selectedDevice(), "core-01");
+    await page.locator("#devicesSearchButton").click();
+    const search = page.locator("#devicesSearchInput");
+    await search.evaluate((input) => input.setSelectionRange(0, 0));
+    await search.press("ArrowRight");
+    assert.equal(await search.evaluate((input) => input.selectionStart), 1);
+    assert.equal(await selectedDevice(), "core-01");
+    await search.press("Escape");
+    await page.locator("#devicesGridViewButton").click();
+    await page.keyboard.press("ArrowRight");
+    assert.equal(await selectedDevice(), "core-01", "Arrow navigation is disabled in grid mode");
+    await page.locator("#devicesCarouselViewButton").click();
+
     for (const [name, width, height] of [["desktop", 1440, 1000], ["short-desktop", 1440, 800], ["tablet", 1024, 900], ["mobile", 390, 844], ["narrow", 320, 700]]) {
       await page.setViewportSize({ width, height });
       await page.evaluate(() => window.frontendFixture.setHistoryOverlayOpen(true, false));
@@ -981,13 +1005,16 @@ test("isolated browser fixture verifies truthful monitor/history/operational vie
         const rect = panel.getBoundingClientRect();
         const nav = panel.closest("nav");
         const buttons = [...nav.querySelectorAll("button")].filter((button) => button.offsetWidth > 0);
+        const items = buttons.map((button) => (button.querySelector("svg, img") || button).getBoundingClientRect());
         return {
           fits: rect.left >= 0 && rect.right <= innerWidth && rect.bottom <= innerHeight,
+          gaps: items.slice(1).map((item, index) => item.left - items[index].right),
           overflowing: [nav, panel, ...buttons].filter((node) => node.scrollWidth > node.clientWidth + 1).map((node) => node.className)
         };
       });
       assert.equal(operational.fits, true, name);
       assert.deepEqual(operational.overflowing, [], name);
+      assert.ok(Math.max(...operational.gaps) - Math.min(...operational.gaps) < 1, name);
       await page.screenshot({ path: join(output, "monitoring-" + name + ".png"), animations: "disabled" });
       await page.keyboard.press("Escape");
       assert.equal(await statusPanel.isVisible(), false);
@@ -1093,6 +1120,27 @@ test("isolated browser fixture verifies truthful monitor/history/operational vie
     assert.ok(topology.negativePan.pan.x > 0 && topology.negativePan.pan.y > 0);
     assert.equal(topology.negativePan.fits, true);
     await page.screenshot({ path: join(output, "map-negative-pan.png"), animations: "disabled" });
+    const mapCenter = () => page.evaluate(() => {
+      const stage = document.getElementById("showcaseMap");
+      const plane = document.getElementById("showcaseMapPlane");
+      const transform = new DOMMatrixReadOnly(getComputedStyle(plane).transform);
+      return {
+        scale: transform.a,
+        x: (stage.clientWidth / 2 - transform.e) / transform.a,
+        y: (stage.clientHeight / 2 - transform.f) / transform.d
+      };
+    });
+    const beforeZoom = await mapCenter();
+    await page.locator("#showcaseZoomIn").click();
+    const zoomedIn = await mapCenter();
+    assert.ok(zoomedIn.scale > beforeZoom.scale);
+    await page.locator("#showcaseZoomOut").click();
+    const afterZoom = await mapCenter();
+    assert.equal(afterZoom.scale, beforeZoom.scale);
+    for (const center of [zoomedIn, afterZoom]) {
+      assert.ok(Math.hypot(center.x - beforeZoom.x, center.y - beforeZoom.y) * center.scale < 1, "The logical map point stays under the center");
+    }
+    topology.zoom = { beforeZoom, zoomedIn, afterZoom };
     topology.reset = await page.evaluate(() => {
       const api = window.frontendFixture;
       api.renderShowcaseTopology({ resetLayout: true });
