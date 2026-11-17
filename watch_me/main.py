@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+from email.message import EmailMessage
+from email.utils import formatdate, make_msgid
 from pathlib import Path
+import smtplib
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -38,6 +41,7 @@ poller_supervisor = PollerSupervisor(state, ROOT_DIR)
 subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
 seed_configs: dict[str, SnmpSeedConfig] = {}
 poll_lock = asyncio.Lock()
+test_email_lock = asyncio.Lock()
 
 
 @app.exception_handler(ConcurrentStateError)
@@ -155,6 +159,42 @@ async def snapshot(response: Response) -> dict[str, Any]:
         "last_poll_run": state.poll_runs[0] if state.poll_runs else None,
     }
     return data
+
+
+def send_mailpit_test_email() -> None:
+    message = EmailMessage()
+    message["From"] = "watchme@example.test"
+    message["To"] = "operator@example.test"
+    message["Subject"] = "Watch.me - test alert"
+    message["Date"] = formatdate(usegmt=True)
+    message["Message-ID"] = make_msgid(domain="example.test")
+    message.set_content("This is a test message sent from the watch.me dashboard. No real alert was triggered.")
+    smtp = smtplib.SMTP("127.0.0.1", 1025, timeout=3)
+    try:
+        smtp.send_message(message)
+    finally:
+        smtp.close()
+
+
+@app.post("/api/notifications/test-email")
+async def send_test_email(request: Request) -> dict[str, str]:
+    loopback = {"127.0.0.1", "::1"}
+    if (request.client is None or request.client.host not in loopback
+            or request.url.hostname not in loopback | {"localhost"}
+            or request.headers.get("origin") not in {None, f"{request.url.scheme}://{request.url.netloc}"}):
+        raise HTTPException(status_code=403, detail="The test email is only available from this Mac.")
+    if test_email_lock.locked():
+        raise HTTPException(status_code=409, detail="A test email is already being sent.")
+    async with test_email_lock:
+        try:
+            await asyncio.to_thread(send_mailpit_test_email)
+        except ConnectionRefusedError as exc:
+            raise HTTPException(status_code=503, detail="Mailpit is not listening on 127.0.0.1:1025.") from exc
+        except TimeoutError as exc:
+            raise HTTPException(status_code=504, detail="Mailpit did not confirm delivery in time. Check its inbox before retrying.") from exc
+        except (OSError, smtplib.SMTPException) as exc:
+            raise HTTPException(status_code=502, detail="Could not confirm delivery to Mailpit. Check its inbox and Terminal output before retrying.") from exc
+    return {"status": "accepted"}
 
 
 @app.get("/api/poll-runs")

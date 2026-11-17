@@ -64,6 +64,61 @@ def test_launch_and_backup_scripts_never_install_or_download():
             assert "--timeout-graceful-shutdown 15" in source
 
 
+def test_dashboard_test_email_is_local_and_reports_smtp_errors():
+    spec = importlib.util.spec_from_file_location("watch_me._mailpit_route_test", ROOT / "watch_me/main.py")
+    module = importlib.util.module_from_spec(spec)
+    with patch("watch_me.state.WatchMeState"):
+        spec.loader.exec_module(module)
+
+    async def request(*, client="127.0.0.1", host="127.0.0.1:5173", origin=None):
+        messages = []
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message):
+            messages.append(message)
+
+        headers = [(b"host", host.encode())]
+        if origin:
+            headers.append((b"origin", origin.encode()))
+        await module.app({
+            "type": "http", "http_version": "1.1", "method": "POST", "scheme": "http",
+            "path": "/api/notifications/test-email", "query_string": b"", "headers": headers,
+            "client": (client, 1234), "server": ("127.0.0.1", 5173),
+        }, receive, send)
+        return messages[0]["status"], json.loads(messages[1]["body"])
+
+    async def verify():
+        with patch.object(module.smtplib, "SMTP") as smtp:
+            for options in (
+                {"client": "192.0.2.3"},
+                {"origin": "https://other.example.test"},
+                {"host": "other.example.test:5173", "origin": "http://other.example.test:5173"},
+            ):
+                assert (await request(**options))[0] == 403
+            smtp.assert_not_called()
+            async with module.test_email_lock:
+                assert (await request())[0] == 409
+                smtp.assert_not_called()
+            assert await request(origin="http://127.0.0.1:5173") == (200, {"status": "accepted"})
+            smtp.assert_called_once_with("127.0.0.1", 1025, timeout=3)
+            message = smtp.return_value.send_message.call_args.args[0]
+            assert message["From"] == "watchme@example.test"
+            assert message["To"] == "operator@example.test"
+            assert message["Subject"] == "Watch.me - test alert"
+            assert "No real alert was triggered" in message.get_content()
+            smtp.return_value.close.assert_called_once()
+            smtp.side_effect = ConnectionRefusedError
+            assert await request() == (503, {"detail": "Mailpit is not listening on 127.0.0.1:1025."})
+            smtp.side_effect = TimeoutError
+            assert (await request())[0] == 504
+            smtp.side_effect = module.smtplib.SMTPException
+            assert (await request())[0] == 502
+
+    asyncio.run(verify())
+
+
 def test_retired_speed_test_routes_and_assets_are_not_served(tmp_path, monkeypatch):
     url = f"sqlite:///{tmp_path / 'monitor.db'}"
     monkeypatch.setenv("DATABASE_URL", url)
