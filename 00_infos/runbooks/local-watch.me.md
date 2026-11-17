@@ -65,7 +65,7 @@ an `operator@watch.me` gesendet, mit Absender `monitor@watch.me`. Bereits offene
 passende Alarme werden beim ersten Start mitgesendet. Die Datenbank speichert
 die SMTP-Bestaetigung pro Alarmepisode; erneutes Polling sendet sie nicht erneut.
 Nach einem SMTP-Fehler bleiben noch offene und beobachtete Alarme fuer den naechsten
-Versuch berechtigt. Ohne die Umgebungsvariable bleibt der Versand aus.
+Versuch berechtigt. Ohne lokale Aktivierung oder Umgebungsvariable bleibt der Versand aus.
 Das ist kein externer Mailversand.
 
 Fuer Mailpit auf einem anderen Rechner der isolierten LAN kann
@@ -77,12 +77,16 @@ aber keine Live-Datenbank und keine echten Alarme:
 WATCH_ME_MAILPIT_HOST=192.168.0.11 .venv/bin/python -m watch_me.alert_email --test
 ```
 
-Erst nach der Kontrolle im Windows-Posteingang den automatischen Versand auf
-das Ziel umstellen:
+Nach der Kontrolle im Windows-Posteingang kann die Einstellung dauerhaft in
+`data/watch.me.mailpit.json` (nicht versioniert) gespeichert werden:
 
-```bash
-WATCH_ME_MAILPIT_ALERTS=1 WATCH_ME_MAILPIT_HOST=192.168.0.11 ./scripts/run_watch.me.sh
+```json
+{"enabled": true, "host": "192.168.0.11"}
 ```
+
+watch.me uebernimmt die Einstellung beim normalen Neustart. `enabled: false`
+deaktiviert den Versand wieder. Die Umgebungsvariablen `WATCH_ME_MAILPIT_ALERTS`
+und `WATCH_ME_MAILPIT_HOST` haben Vorrang fuer den jeweiligen Start.
 
 Der Zielwechsel sendet keine bereits bestaetigten Alarmepisoden erneut. Fuer
 diesen unverschluesselten LAN-Test den Windows-SMTP-Port nur fuer die Adresse

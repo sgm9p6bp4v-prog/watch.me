@@ -7,6 +7,7 @@ from email.message import EmailMessage
 from email.utils import formatdate
 from hashlib import sha256
 from ipaddress import IPv4Address, IPv4Network
+import json
 import logging
 import os
 from pathlib import Path
@@ -29,16 +30,34 @@ MAILPIT_LAN_NETWORKS = tuple(IPv4Network(network) for network in ("10.0.0.0/8", 
 BATCH_SIZE = 20
 
 
-def configured_mailpit_host() -> str:
-    value = os.getenv("WATCH_ME_MAILPIT_HOST", MAILPIT_LOCAL_HOST).strip()
+def configured_mailpit_host(default: str = MAILPIT_LOCAL_HOST) -> str:
+    value = os.getenv("WATCH_ME_MAILPIT_HOST", default)
     error = "WATCH_ME_MAILPIT_HOST must be 127.0.0.1 or a private IPv4 address."
     try:
-        address = IPv4Address(value)
+        address = IPv4Address(value.strip())
     except ValueError as exc:
         raise ValueError(error) from exc
     if str(address) != MAILPIT_LOCAL_HOST and not any(address in network for network in MAILPIT_LAN_NETWORKS):
         raise ValueError(error)
     return str(address)
+
+
+def automatic_mailpit_host(config_path: Path) -> str | None:
+    override = os.getenv("WATCH_ME_MAILPIT_ALERTS")
+    if override is not None and override != "1":
+        return None
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        config = {}
+    if not isinstance(config, dict) or not isinstance(config.get("enabled", False), bool):
+        raise ValueError(f"{config_path.name} must contain a JSON object with a boolean enabled flag")
+    if not config.get("enabled") and override != "1":
+        return None
+    host = config.get("host", MAILPIT_LOCAL_HOST)
+    if not isinstance(host, str):
+        raise ValueError(f"{config_path.name}: host must be an IPv4 address string")
+    return configured_mailpit_host(host)
 
 
 def _message(alert: Any) -> EmailMessage:

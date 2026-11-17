@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 from pathlib import Path
 import smtplib
 from typing import Any
@@ -13,7 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, StrictBool
 
-from .alert_email import MAILPIT_PORT, configured_mailpit_host, run_alert_email_worker, send_test_alert
+from .alert_email import MAILPIT_PORT, automatic_mailpit_host, run_alert_email_worker, send_test_alert
 from .poller_service import PollerSupervisor
 from .polling import (
     load_seed_configs,
@@ -35,6 +34,7 @@ STATE_PATH = ROOT_DIR / "data" / "watch.me_state.json"
 if not STATE_PATH.exists() and (ROOT_DIR / "data" / "netwatch_state.json").exists():
     STATE_PATH = ROOT_DIR / "data" / "netwatch_state.json"
 DATABASE_URL = default_database_url(ROOT_DIR)
+MAILPIT_CONFIG_PATH = ROOT_DIR / "data/watch.me.mailpit.json"
 TEST_MAILPIT_HOST = "192.168.0.11"
 
 app = FastAPI(title="watch.me", version="0.1.0")
@@ -134,17 +134,22 @@ async def startup() -> None:
     state.reload()
     load_persisted_seed_configs()
     await poller_supervisor.start()
-    if os.getenv("WATCH_ME_MAILPIT_ALERTS") == "1" and state.store and alert_email_task is None:
-        try:
-            host = configured_mailpit_host()
-        except ValueError as exc:
-            logging.getLogger(__name__).error("Alert email disabled: %s", exc)
-            return
-        alert_email_stop.clear()
-        alert_email_task = asyncio.create_task(
-            run_alert_email_worker(state.store.engine, ROOT_DIR / "data/watch.me.alert-email.lock", alert_email_stop, host),
-            name="watch.me Mailpit alerts",
-        )
+    if not state.store or alert_email_task is not None:
+        return
+    log = logging.getLogger("uvicorn.error")
+    try:
+        host = automatic_mailpit_host(MAILPIT_CONFIG_PATH)
+    except (OSError, ValueError) as exc:
+        log.error("Alert email disabled: %s", exc)
+        return
+    if host is None:
+        return
+    alert_email_stop.clear()
+    alert_email_task = asyncio.create_task(
+        run_alert_email_worker(state.store.engine, ROOT_DIR / "data/watch.me.alert-email.lock", alert_email_stop, host),
+        name="watch.me Mailpit alerts",
+    )
+    log.info("Automatic critical alert emails configured for Mailpit at %s:%s", host, MAILPIT_PORT)
 
 
 @app.on_event("shutdown")

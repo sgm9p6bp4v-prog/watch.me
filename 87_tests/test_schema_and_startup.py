@@ -15,7 +15,7 @@ import sqlalchemy as sa
 import pytest
 
 from watch_me import storage
-from watch_me.alert_email import configured_mailpit_host, send_pending_alert_emails, send_test_alert
+from watch_me.alert_email import automatic_mailpit_host, configured_mailpit_host, send_pending_alert_emails, send_test_alert
 from watch_me.state import WatchMeState
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -145,16 +145,42 @@ def test_mailpit_host_configuration_rejects_non_lan_targets(monkeypatch, host):
         configured_mailpit_host()
 
 
+def test_persistent_mailpit_config_and_env_overrides(monkeypatch, tmp_path):
+    monkeypatch.delenv("WATCH_ME_MAILPIT_ALERTS", raising=False)
+    monkeypatch.delenv("WATCH_ME_MAILPIT_HOST", raising=False)
+    config = tmp_path / "watch.me.mailpit.json"
+    assert automatic_mailpit_host(config) is None
+    config.write_text('{"enabled": true, "host": "192.168.0.11"}', encoding="utf-8")
+    assert automatic_mailpit_host(config) == "192.168.0.11"
+    monkeypatch.setenv("WATCH_ME_MAILPIT_HOST", "127.0.0.1")
+    assert automatic_mailpit_host(config) == "127.0.0.1"
+    monkeypatch.setenv("WATCH_ME_MAILPIT_ALERTS", "0")
+    assert automatic_mailpit_host(config) is None
+    monkeypatch.setenv("WATCH_ME_MAILPIT_ALERTS", "1")
+    assert automatic_mailpit_host(tmp_path / "missing.json") == "127.0.0.1"
+    monkeypatch.delenv("WATCH_ME_MAILPIT_HOST")
+    config.write_text('{"enabled": true, "host": "8.8.8.8"}', encoding="utf-8")
+    with pytest.raises(ValueError, match="private IPv4"):
+        automatic_mailpit_host(config)
+    config.write_text('{"enabled": "true", "host": "192.168.0.11"}', encoding="utf-8")
+    with pytest.raises(ValueError, match="boolean enabled"):
+        automatic_mailpit_host(config)
+
+
 def test_dashboard_test_alert_is_local_and_retired_routes_are_not_served(tmp_path, monkeypatch):
     url = f"sqlite:///{tmp_path / 'monitor.db'}"
     monkeypatch.setenv("DATABASE_URL", url)
     monkeypatch.setenv("WATCH_ME_MASTER_KEY", "isolated-startup-test-key")
+    monkeypatch.delenv("WATCH_ME_MAILPIT_ALERTS", raising=False)
+    monkeypatch.delenv("WATCH_ME_MAILPIT_HOST", raising=False)
     state = WatchMeState(database_url=url, load_history=False)
     path = ROOT / "watch_me/main.py"
     spec = importlib.util.spec_from_file_location("watch_me._retired_routes_test", path)
     module = importlib.util.module_from_spec(spec)
     with patch("watch_me.state.WatchMeState", return_value=state):
         spec.loader.exec_module(module)
+    config = tmp_path / "watch.me.mailpit.json"
+    monkeypatch.setattr(module, "MAILPIT_CONFIG_PATH", config)
     started, stopped = AsyncMock(), AsyncMock()
     monkeypatch.setattr(module.poller_supervisor, "start", started)
     monkeypatch.setattr(module.poller_supervisor, "stop", stopped)
@@ -219,6 +245,13 @@ def test_dashboard_test_alert_is_local_and_retired_routes_are_not_served(tmp_pat
         finally:
             await module.shutdown()
         stopped.assert_awaited_once()
+
+        config.write_text('{"enabled": true, "host": "192.168.0.11"}', encoding="utf-8")
+        with patch.object(module, "run_alert_email_worker", new_callable=AsyncMock) as worker:
+            await module.startup()
+            await module.shutdown()
+            worker.assert_awaited_once()
+            assert worker.await_args.args[-1] == "192.168.0.11"
 
     try:
         # Startup must leave the old history intact, without using it.
