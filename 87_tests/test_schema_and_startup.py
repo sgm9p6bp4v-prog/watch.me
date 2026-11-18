@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import smtplib
+import ssl
 import sqlite3
 import subprocess
 import sys
@@ -15,7 +16,7 @@ import sqlalchemy as sa
 import pytest
 
 from watch_me import storage
-from watch_me.alert_email import automatic_mailpit_host, configured_mailpit_host, send_pending_alert_emails, send_test_alert
+from watch_me.alert_email import automatic_mailpit_host, configured_mailpit_host, mailpit_tls_context, send_pending_alert_emails, send_test_alert
 from watch_me.state import WatchMeState
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -167,6 +168,58 @@ def test_persistent_mailpit_config_and_env_overrides(monkeypatch, tmp_path):
         automatic_mailpit_host(config)
 
 
+def test_mailpit_starttls_context_requires_valid_configuration(tmp_path):
+    config = tmp_path / "mailpit.json"
+    assert mailpit_tls_context(config) is None
+    config.write_text('{"starttls": "true"}', encoding="utf-8")
+    with pytest.raises(ValueError, match="boolean"):
+        mailpit_tls_context(config)
+    config.write_text('{"starttls": true}', encoding="utf-8")
+    with pytest.raises(ValueError, match="ca_file"):
+        mailpit_tls_context(config)
+    config.write_text('{"starttls": true, "ca_file": "missing.pem"}', encoding="utf-8")
+    with pytest.raises(FileNotFoundError):
+        mailpit_tls_context(config)
+    context = ssl.create_default_context()
+    with patch("watch_me.alert_email.ssl.create_default_context", return_value=context) as create_context:
+        loaded = mailpit_tls_context(config)
+        create_context.assert_called_once_with(cafile=str(tmp_path / "missing.pem"))
+    assert loaded.check_hostname is True
+    assert loaded.verify_mode == ssl.CERT_REQUIRED
+    assert loaded.minimum_version >= ssl.TLSVersion.TLSv1_2
+
+
+@pytest.mark.parametrize("error", [smtplib.SMTPNotSupportedError, ssl.SSLCertVerificationError])
+def test_mailpit_starttls_never_falls_back_or_records_failed_delivery(tmp_path, error):
+    engine = storage.create_storage_engine(f"sqlite:///{tmp_path / 'mail.db'}")
+    storage.metadata.create_all(engine, tables=[storage.devices, storage.alerts, storage.alert_email_receipts])
+    with engine.begin() as conn:
+        conn.execute(storage.alerts.insert().values(
+            id="live-alert-tls-test", title="TLS test", created_at="2026-11-18T10:00:00+00:00",
+            state="active", severity="critical", payload={"quality": "observed"},
+        ))
+    context = ssl.create_default_context()
+    try:
+        with patch("watch_me.alert_email.smtplib.SMTP") as connect:
+            smtp = connect.return_value
+            smtp.starttls.side_effect = error("TLS unavailable or invalid")
+            with pytest.raises(error):
+                send_pending_alert_emails(engine, lambda: False, "192.168.0.11", context)
+            connect.assert_called_once()
+            smtp.starttls.assert_called_once_with(context=context)
+            smtp.send_message.assert_not_called()
+            smtp.close.assert_called_once()
+            with engine.connect() as conn:
+                assert conn.execute(sa.select(sa.func.count()).select_from(storage.alert_email_receipts)).scalar_one() == 0
+            smtp.reset_mock()
+            smtp.starttls.side_effect = None
+            assert send_pending_alert_emails(engine, lambda: False, "192.168.0.11", context) == 1
+            assert [call[0] for call in smtp.method_calls] == ["starttls", "ehlo", "send_message", "close"]
+            assert send_pending_alert_emails(engine, lambda: False, "192.168.0.11", context) == 0
+    finally:
+        engine.dispose()
+
+
 def test_dashboard_test_alert_is_local_and_retired_routes_are_not_served(tmp_path, monkeypatch):
     url = f"sqlite:///{tmp_path / 'monitor.db'}"
     monkeypatch.setenv("DATABASE_URL", url)
@@ -213,7 +266,7 @@ def test_dashboard_test_alert_is_local_and_retired_routes_are_not_served(tmp_pat
             assert status == 200
             assert b"presentationSpeedTestButton" not in body
             assert b"dashboardTestEmailButton" not in body
-            assert b"dashboardTestAlertButton" in body
+            assert b"dashboardTestAlertButton" not in body
             assert b"speedTestModal" not in body
             assert b"presentationDashboardCards" in body
             for path in ("/preview/network-test", "/assets/network-test.js",
@@ -236,12 +289,15 @@ def test_dashboard_test_alert_is_local_and_retired_routes_are_not_served(tmp_pat
                 status, body = await request("POST", alert_path, origin="http://127.0.0.1:5173")
                 assert status == 200
                 assert json.loads(body) == {"status": "accepted", "host": "192.168.0.11", "port": 1025}
-                send_test.assert_called_once_with("192.168.0.11")
+                send_test.assert_called_once_with("192.168.0.11", None)
                 send_test.side_effect = TimeoutError
                 status, body = await request("POST", alert_path)
                 assert status == 504 and "192.168.0.11:1025" in json.loads(body)["detail"]
                 send_test.side_effect = ConnectionRefusedError
                 assert (await request("POST", alert_path))[0] == 503
+                send_test.side_effect = ssl.SSLCertVerificationError
+                status, body = await request("POST", alert_path)
+                assert status == 502 and "No unencrypted retry" in json.loads(body)["detail"]
         finally:
             await module.shutdown()
         stopped.assert_awaited_once()
@@ -251,7 +307,7 @@ def test_dashboard_test_alert_is_local_and_retired_routes_are_not_served(tmp_pat
             await module.startup()
             await module.shutdown()
             worker.assert_awaited_once()
-            assert worker.await_args.args[-1] == "192.168.0.11"
+            assert worker.await_args.args[-2:] == ("192.168.0.11", None)
 
     try:
         # Startup must leave the old history intact, without using it.

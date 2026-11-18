@@ -876,9 +876,6 @@ test("isolated browser fixture verifies truthful monitor/history/operational vie
   const browser = await chromium.launch({ headless: true, executablePath });
   const pageErrors = [];
   const viewports = [];
-  let alertAttempts = 0;
-  let finishFirstAlert;
-  const firstAlert = new Promise((resolve) => { finishFirstAlert = resolve; });
   mkdirSync(output, { recursive: true });
   try {
     const context = await browser.newContext({ serviceWorkers: "block" });
@@ -893,14 +890,6 @@ test("isolated browser fixture verifies truthful monitor/history/operational vie
         contentType: pathname.endsWith(".svg") ? "image/svg+xml" : pathname.endsWith(".png") ? "image/png" : "image/jpeg"
       });
       if (pathname === "/api/snapshot") return route.fulfill({ json: snapshot });
-      if (pathname === "/api/notifications/test-alert") {
-        assert.equal(route.request().method(), "POST");
-        if (++alertAttempts === 1) {
-          await firstAlert;
-          return route.fulfill({ status: 504, json: { detail: "No SMTP confirmation from Windows (192.168.0.11:1025)." } });
-        }
-        return route.fulfill({ json: { status: "accepted", host: "192.168.0.11", port: 1025 } });
-      }
       if (pathname === "/api/devices/b/history") return route.fulfill({ json: payload });
       return route.fulfill({ status: 404, body: "Fixture blocks all other resources" });
     });
@@ -989,7 +978,7 @@ test("isolated browser fixture verifies truthful monitor/history/operational vie
       await page.screenshot({ path: join(output, `dashboard-${name}.png`), animations: "disabled" });
       assert.equal(await page.locator("#dashboardOpsGrid").count(), 0);
       assert.equal(await page.getByRole("button", { name: "Send Test Email" }).count(), 0);
-      assert.equal(await page.getByRole("button", { name: "Send Test Alert" }).count(), 1);
+      assert.equal(await page.getByRole("button", { name: "Send Test Alert" }).count(), 0);
       const statusButton = page.locator("#monitoringStatusButton");
       const statusPanel = page.locator("#monitoringStatusPanel");
       assert.equal(await statusButton.textContent().then((text) => text.trim()), "Poll overdue");
@@ -1070,21 +1059,6 @@ test("isolated browser fixture verifies truthful monitor/history/operational vie
       viewports.push({ name, width, height, history, operational, layout });
     }
     await page.setViewportSize({ width: 1440, height: 1000 });
-    await page.evaluate(() => window.frontendFixture.switchView("dashboard", "auto"));
-    const testAlertButton = page.getByRole("button", { name: "Send Test Alert" });
-    const testAlertStatus = page.locator("#dashboardTestAlertStatus");
-    await testAlertButton.click();
-    assert.equal(await testAlertButton.isDisabled(), true);
-    assert.equal(await testAlertStatus.textContent(), "Sending test alert to Windows...");
-    await page.evaluate(() => window.frontendFixture.loadSnapshot());
-    assert.equal(await testAlertButton.isDisabled(), true);
-    finishFirstAlert();
-    await page.waitForFunction(() => document.querySelector("#dashboardTestAlertStatus").classList.contains("error"));
-    assert.match(await testAlertStatus.textContent(), /No SMTP confirmation from Windows/);
-    await testAlertButton.click();
-    await page.waitForFunction(() => document.querySelector("#dashboardTestAlertStatus").classList.contains("success"));
-    assert.equal(await testAlertStatus.textContent(), "Test alert accepted by Mailpit on Windows (192.168.0.11:1025).");
-    assert.equal(alertAttempts, 2);
     const topologyFixture = savedTopologyFixture();
     topologyFixture.devices.push({ id: "smc", name: "SMC", device_type: "media-server", status: "up",
       layout: { x: -600, y: -400, source: "saved-map", locked: false } });

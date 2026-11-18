@@ -4,6 +4,7 @@ import asyncio
 import logging
 from pathlib import Path
 import smtplib
+import ssl
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
@@ -12,7 +13,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, StrictBool
 
-from .alert_email import MAILPIT_PORT, automatic_mailpit_host, run_alert_email_worker, send_test_alert
+from .alert_email import MAILPIT_PORT, automatic_mailpit_host, mailpit_tls_context, run_alert_email_worker, send_test_alert
 from .poller_service import PollerSupervisor
 from .polling import (
     load_seed_configs,
@@ -139,6 +140,7 @@ async def startup() -> None:
     log = logging.getLogger("uvicorn.error")
     try:
         host = automatic_mailpit_host(MAILPIT_CONFIG_PATH)
+        context = mailpit_tls_context(MAILPIT_CONFIG_PATH) if host is not None else None
     except (OSError, ValueError) as exc:
         log.error("Alert email disabled: %s", exc)
         return
@@ -146,10 +148,11 @@ async def startup() -> None:
         return
     alert_email_stop.clear()
     alert_email_task = asyncio.create_task(
-        run_alert_email_worker(state.store.engine, ROOT_DIR / "data/watch.me.alert-email.lock", alert_email_stop, host),
+        run_alert_email_worker(state.store.engine, ROOT_DIR / "data/watch.me.alert-email.lock", alert_email_stop, host, context),
         name="watch.me Mailpit alerts",
     )
-    log.info("Automatic critical alert emails configured for Mailpit at %s:%s", host, MAILPIT_PORT)
+    log.info("Automatic critical alert emails configured for Mailpit at %s:%s (%s)",
+             host, MAILPIT_PORT, "verified STARTTLS required" if context is not None else "unencrypted")
 
 
 @app.on_event("shutdown")
@@ -210,7 +213,14 @@ async def send_dashboard_test_alert(request: Request) -> dict[str, str | int]:
     target = f"{TEST_MAILPIT_HOST}:{MAILPIT_PORT}"
     async with test_alert_lock:
         try:
-            accepted = await asyncio.to_thread(send_test_alert, TEST_MAILPIT_HOST)
+            context = mailpit_tls_context(MAILPIT_CONFIG_PATH)
+            accepted = await asyncio.to_thread(send_test_alert, TEST_MAILPIT_HOST, context)
+        except ssl.SSLCertVerificationError as exc:
+            raise HTTPException(status_code=502, detail="Mailpit certificate verification failed. No unencrypted retry was made.") from exc
+        except smtplib.SMTPNotSupportedError as exc:
+            raise HTTPException(status_code=502, detail="Mailpit does not support the required STARTTLS. No unencrypted retry was made.") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=503, detail="Invalid Mailpit TLS configuration.") from exc
         except ConnectionRefusedError as exc:
             raise HTTPException(status_code=503, detail=f"Windows refused the connection on {target}. Check that Mailpit is listening.") from exc
         except TimeoutError as exc:

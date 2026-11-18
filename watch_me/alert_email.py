@@ -12,6 +12,7 @@ import logging
 import os
 from pathlib import Path
 import smtplib
+import ssl
 from typing import Any, Callable
 
 from sqlalchemy import func, select
@@ -30,6 +31,34 @@ MAILPIT_LAN_NETWORKS = tuple(IPv4Network(network) for network in ("10.0.0.0/8", 
 BATCH_SIZE = 20
 
 
+def _read_mailpit_config(config_path: Path) -> dict[str, Any]:
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(config, dict) or not isinstance(config.get("enabled", False), bool):
+        raise ValueError(f"{config_path.name} must contain a JSON object with a boolean enabled flag")
+    return config
+
+
+def mailpit_tls_context(config_path: Path) -> ssl.SSLContext | None:
+    config = _read_mailpit_config(config_path)
+    required = config.get("starttls", False)
+    if not isinstance(required, bool):
+        raise ValueError("starttls must be a boolean")
+    if not required:
+        return None
+    ca_file = config.get("ca_file")
+    if not isinstance(ca_file, str) or not ca_file.strip():
+        raise ValueError("STARTTLS requires a ca_file with the trusted CA certificate")
+    path = Path(ca_file)
+    if not path.is_absolute():
+        path = config_path.parent / path
+    context = ssl.create_default_context(cafile=str(path))
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    return context
+
+
 def configured_mailpit_host(default: str = MAILPIT_LOCAL_HOST) -> str:
     value = os.getenv("WATCH_ME_MAILPIT_HOST", default)
     error = "WATCH_ME_MAILPIT_HOST must be 127.0.0.1 or a private IPv4 address."
@@ -46,12 +75,7 @@ def automatic_mailpit_host(config_path: Path) -> str | None:
     override = os.getenv("WATCH_ME_MAILPIT_ALERTS")
     if override is not None and override != "1":
         return None
-    try:
-        config = json.loads(config_path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        config = {}
-    if not isinstance(config, dict) or not isinstance(config.get("enabled", False), bool):
-        raise ValueError(f"{config_path.name} must contain a JSON object with a boolean enabled flag")
+    config = _read_mailpit_config(config_path)
     if not config.get("enabled") and override != "1":
         return None
     host = config.get("host", MAILPIT_LOCAL_HOST)
@@ -77,7 +101,10 @@ def _message(alert: Any) -> EmailMessage:
     return message
 
 
-def send_pending_alert_emails(engine: Engine, should_stop: Callable[[], bool], host: str = MAILPIT_LOCAL_HOST) -> int:
+def send_pending_alert_emails(
+    engine: Engine, should_stop: Callable[[], bool], host: str = MAILPIT_LOCAL_HOST,
+    tls_context: ssl.SSLContext | None = None,
+) -> int:
     sent = select(alert_email_receipts.c.alert_id).where(
         alert_email_receipts.c.alert_id == alerts.c.id,
         alert_email_receipts.c.opened_at == alerts.c.created_at,
@@ -102,6 +129,9 @@ def send_pending_alert_emails(engine: Engine, should_stop: Callable[[], bool], h
     accepted = 0
     smtp = smtplib.SMTP(host, MAILPIT_PORT, local_hostname="watchme.localhost", timeout=3)
     try:
+        if tls_context is not None:
+            smtp.starttls(context=tls_context)
+            smtp.ehlo()
         for alert in pending:
             if should_stop():
                 break
@@ -116,14 +146,17 @@ def send_pending_alert_emails(engine: Engine, should_stop: Callable[[], bool], h
     return accepted
 
 
-async def run_alert_email_worker(engine: Engine, lock_path: Path, stop: asyncio.Event, host: str) -> None:
+async def run_alert_email_worker(
+    engine: Engine, lock_path: Path, stop: asyncio.Event, host: str,
+    tls_context: ssl.SSLContext | None = None,
+) -> None:
     with poller_lock(lock_path) as acquired:
         if not acquired:
             logger.warning("Another watch.me alert email worker is already running")
             return
         while not stop.is_set():
             try:
-                await asyncio.to_thread(send_pending_alert_emails, engine, stop.is_set, host)
+                await asyncio.to_thread(send_pending_alert_emails, engine, stop.is_set, host, tls_context)
             except Exception as exc:
                 logger.warning("Alert email batch did not finish (%s); will retry", type(exc).__name__)
             try:
@@ -132,7 +165,7 @@ async def run_alert_email_worker(engine: Engine, lock_path: Path, stop: asyncio.
                 pass
 
 
-def send_test_alert(host: str) -> int:
+def send_test_alert(host: str, tls_context: ssl.SSLContext | None = None) -> int:
     # Exercise the normal alert-selection and delivery path without touching live data.
     engine = create_storage_engine("sqlite://")
     try:
@@ -146,7 +179,7 @@ def send_test_alert(host: str) -> int:
                 created_at=datetime.now(timezone.utc).isoformat(),
                 payload={"quality": "observed", "detail": "This is a synthetic watch.me delivery test. No real device was affected."},
             ))
-        return send_pending_alert_emails(engine, lambda: False, host)
+        return send_pending_alert_emails(engine, lambda: False, host, tls_context)
     finally:
         engine.dispose()
 
@@ -154,13 +187,19 @@ def send_test_alert(host: str) -> int:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Send a synthetic watch.me alert through the normal Mailpit delivery path.")
     parser.add_argument("--test", action="store_true", required=True, help="Send one synthetic critical alert")
-    parser.parse_args()
+    parser.add_argument("--tls-ca", type=Path, help="Require STARTTLS and trust this CA certificate for the test")
+    args = parser.parse_args()
     try:
         host = configured_mailpit_host()
-    except ValueError as exc:
+        if args.tls_ca:
+            context = ssl.create_default_context(cafile=str(args.tls_ca))
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+        else:
+            context = mailpit_tls_context(Path(__file__).resolve().parent.parent / "data/watch.me.mailpit.json")
+    except (OSError, ValueError) as exc:
         parser.exit(2, f"{exc}\n")
     try:
-        accepted = send_test_alert(host)
+        accepted = send_test_alert(host, context)
     except (OSError, smtplib.SMTPException) as exc:
         parser.exit(1, f"No SMTP confirmation from {host}:{MAILPIT_PORT}: {exc}\n")
     if accepted != 1:

@@ -92,6 +92,41 @@ Der Zielwechsel sendet keine bereits bestaetigten Alarmepisoden erneut. Fuer
 diesen unverschluesselten LAN-Test den Windows-SMTP-Port nur fuer die Adresse
 des watch.me-Macs freigeben; die Mailpit-Weboberflaeche kann lokal bleiben.
 
+### STARTTLS vorbereiten
+
+STARTTLS ist optional im Code vorbereitet, aber ohne Zertifikat-Konfiguration
+noch nicht aktiv. Die private Server-Schluesseldatei bleibt auf Windows.
+Eine dedizierte CA muss ein Serverzertifikat mit `subjectAltName` vom Typ
+`IP Address:192.168.0.11` und `serverAuth` ausstellen. watch.me benoetigt nur
+das oeffentliche CA-Zertifikat, nicht den privaten CA- oder Server-Schluessel.
+
+Nach Bereitstellung der Dateien Mailpit auf Windows mit den bisherigen
+Bind-Adressen und diesen zusaetzlichen Optionen starten:
+
+```powershell
+--smtp-tls-cert C:\Mailpit\tls\server.pem --smtp-tls-key C:\Mailpit\tls\server-key.pem --smtp-require-starttls
+```
+
+Ein einzelner synthetischer Test kann TLS pruefen, bevor der automatische
+Versand umgestellt wird:
+
+```bash
+WATCH_ME_MAILPIT_HOST=192.168.0.11 .venv/bin/python -m watch_me.alert_email --test --tls-ca /pfad/zur/watch-me-ca.pem
+```
+
+Erst danach die lokale Konfiguration ergaenzen und watch.me neu starten:
+
+```json
+{"enabled": true, "host": "192.168.0.11", "starttls": true, "ca_file": "tls/watch-me-ca.pem"}
+```
+
+Relative CA-Pfade sind relativ zur Konfigurationsdatei, im Beispiel also
+`data/tls/watch-me-ca.pem`. Ab dann sind STARTTLS, eine vertrauenswuerdige
+Zertifikatskette und die IP-Pruefung zwingend. Fehlt STARTTLS oder schlaegt
+die Zertifikatspruefung fehl, gibt es keinen unverschluesselten Retry und
+keine gespeicherte Zustellbestaetigung. Der Transport nutzt mindestens TLS 1.2.
+Das verschluesselt die SMTP-Verbindung, nicht Mailpits gespeicherte Nachrichten.
+
 ## State und Security
 
 - Operative Persistenz: SQLite `data/watch.me.db`, inklusive WAL/SHM waehrend
