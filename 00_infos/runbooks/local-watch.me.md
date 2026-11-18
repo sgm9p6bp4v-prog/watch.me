@@ -92,10 +92,18 @@ Der Zielwechsel sendet keine bereits bestaetigten Alarmepisoden erneut. Fuer
 diesen unverschluesselten LAN-Test den Windows-SMTP-Port nur fuer die Adresse
 des watch.me-Macs freigeben; die Mailpit-Weboberflaeche kann lokal bleiben.
 
-### STARTTLS vorbereiten
+### STARTTLS
 
-STARTTLS ist optional im Code vorbereitet, aber ohne Zertifikat-Konfiguration
-noch nicht aktiv. Die private Server-Schluesseldatei bleibt auf Windows.
+Live verifiziert und aktiviert am 2026-11-18: Mailpit auf `192.168.0.11:1025`
+verweigert SMTP vor STARTTLS mit `530 5.7.0 Must issue a STARTTLS command first`.
+Die Verbindung handelt TLS 1.3 mit `TLS_AES_128_GCM_SHA256` aus; der Client
+prueft dedizierte CA und Ziel-IP. Ein synthetischer Alert und danach sechs
+automatische Zustellungen wurden bestaetigt. Nachweis:
+`90_reports/mailpit-starttls-2026-11-18.md`.
+
+Die folgende Anleitung beschreibt die reproduzierbare Einrichtung, nicht
+weitere auszufuehrende Schritte auf der bereits konfigurierten Installation.
+Die private Server-Schluesseldatei bleibt auf Windows.
 Eine dedizierte CA muss ein Serverzertifikat mit `subjectAltName` vom Typ
 `IP Address:192.168.0.11` und `serverAuth` ausstellen. watch.me benoetigt nur
 das oeffentliche CA-Zertifikat, nicht den privaten CA- oder Server-Schluessel.
@@ -105,8 +113,9 @@ das oeffentliche CA-Zertifikat, nicht den privaten CA- oder Server-Schluessel.
 `watch_me/windows/New-MailpitCertificateRequest.ps1` verwendet Windows
 Certificate Enrollment und den Microsoft Software Key Storage Provider.
 Python, OpenSSL, Internet und Administratorrechte sind auf Windows nicht
-noetig. Das Skript ist auf dem Mac nur statisch geprueft; der Windows-Lauf
-und die Mailpit-Uebernahme muessen noch vor Ort bestaetigt werden.
+noetig. Der Windows-Lauf hat eine gueltige RSA3072/SHA256-CSR erzeugt; die
+anschliessende TLS-Verbindung bestaetigt Mailpits Besitz der passenden
+privaten Schluesseldatei. Die Windows-Dateirechte wurden nicht separat auditiert.
 
 1. Das Skript nach Windows in den Downloads-Ordner uebertragen. In PowerShell:
 
