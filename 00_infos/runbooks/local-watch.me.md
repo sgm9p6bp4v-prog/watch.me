@@ -100,28 +100,75 @@ Eine dedizierte CA muss ein Serverzertifikat mit `subjectAltName` vom Typ
 `IP Address:192.168.0.11` und `serverAuth` ausstellen. watch.me benoetigt nur
 das oeffentliche CA-Zertifikat, nicht den privaten CA- oder Server-Schluessel.
 
-Nach Bereitstellung der Dateien Mailpit auf Windows mit den bisherigen
-Bind-Adressen und diesen zusaetzlichen Optionen starten:
+#### Offline-Erstellung mit Windows-Bordmitteln
+
+`watch_me/windows/New-MailpitCertificateRequest.ps1` verwendet Windows
+Certificate Enrollment und den Microsoft Software Key Storage Provider.
+Python, OpenSSL, Internet und Administratorrechte sind auf Windows nicht
+noetig. Das Skript ist auf dem Mac nur statisch geprueft; der Windows-Lauf
+und die Mailpit-Uebernahme muessen noch vor Ort bestaetigt werden.
+
+1. Das Skript nach Windows in den Downloads-Ordner uebertragen. In PowerShell:
+
+   ```powershell
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$HOME\Downloads\New-MailpitCertificateRequest.ps1"
+   ```
+
+   Der Bypass gilt nur fuer diesen Prozess, nicht fuer die globale Policy.
+   Das Skript legt im Benutzerprofil `watch-me-mailpit-tls` mit Zugriffsrechten
+   nur fuer den aktuellen Benutzer und SYSTEM an. Es verweigert vorhandene
+   Ausgabeverzeichnisse und erzeugt `server-key.pem` sowie `server.csr`.
+   Die unverschluesselte PEM-Schluesseldatei muss lokal geschuetzt bleiben,
+   da Mailpit sie zum Start lesen muss. Nur `server.csr` zum Mac uebertragen.
+
+2. Einmalig auf dem Mac eine neue, geschuetzte CA anlegen:
+
+   ```bash
+   .venv/bin/python -m watch_me.mailpit_certificates create-ca --directory data/mailpit-ca
+   ```
+
+   Der Ordner hat Modus 0700, `ca-key.pem` Modus 0600. Der CA-Schluessel ist
+   nicht passwortverschluesselt; er gehoert weder nach Git noch auf Windows,
+   sondern bei Bedarf auf ein verschluesseltes Offline-Backup. `ca.pem` ist
+   oeffentlich. Eine vorhandene CA wird niemals ueberschrieben.
+
+3. Nach Rueckgabe der CSR auf dem Mac signieren:
+
+   ```bash
+   .venv/bin/python -m watch_me.mailpit_certificates sign --directory data/mailpit-ca --csr "$HOME/Downloads/server.csr" --output data/mailpit-signed/server.pem
+   ```
+
+   Der Signierer akzeptiert nur eine gueltige RSA-CSR mit mindestens 3072 Bit,
+   setzt ausschliesslich die IP `192.168.0.11` als SAN und erteilt nur
+   `serverAuth`, keine CA-Rechte. `server.pem` ist ein Jahr gueltig und muss
+   rechtzeitig erneuert werden. Nur diese oeffentliche Datei neben
+   `server-key.pem` nach Windows zurueckkopieren. Niemals eine Key-Datei senden.
+
+Keine Zertifikate in den systemweiten Trusted-Root-Store importieren. Die
+dedizierte CA gilt ausschliesslich ueber den expliziten `ca_file` von watch.me.
+
+Nach Bereitstellung der Dateien Mailpit auf Windows aus dessen Programmordner
+mit den bisherigen Bind-Adressen und erzwungenem STARTTLS starten:
 
 ```powershell
---smtp-tls-cert C:\Mailpit\tls\server.pem --smtp-tls-key C:\Mailpit\tls\server-key.pem --smtp-require-starttls
+.\mailpit.exe --smtp 192.168.0.11:1025 --listen 127.0.0.1:8025 --smtp-tls-cert "$HOME\watch-me-mailpit-tls\server.pem" --smtp-tls-key "$HOME\watch-me-mailpit-tls\server-key.pem" --smtp-require-starttls --disable-version-check
 ```
 
 Ein einzelner synthetischer Test kann TLS pruefen, bevor der automatische
 Versand umgestellt wird:
 
 ```bash
-WATCH_ME_MAILPIT_HOST=192.168.0.11 .venv/bin/python -m watch_me.alert_email --test --tls-ca /pfad/zur/watch-me-ca.pem
+WATCH_ME_MAILPIT_HOST=192.168.0.11 .venv/bin/python -m watch_me.alert_email --test --tls-ca data/mailpit-ca/ca.pem
 ```
 
 Erst danach die lokale Konfiguration ergaenzen und watch.me neu starten:
 
 ```json
-{"enabled": true, "host": "192.168.0.11", "starttls": true, "ca_file": "tls/watch-me-ca.pem"}
+{"enabled": true, "host": "192.168.0.11", "starttls": true, "ca_file": "mailpit-ca/ca.pem"}
 ```
 
 Relative CA-Pfade sind relativ zur Konfigurationsdatei, im Beispiel also
-`data/tls/watch-me-ca.pem`. Ab dann sind STARTTLS, eine vertrauenswuerdige
+`data/mailpit-ca/ca.pem`. Ab dann sind STARTTLS, eine vertrauenswuerdige
 Zertifikatskette und die IP-Pruefung zwingend. Fehlt STARTTLS oder schlaegt
 die Zertifikatspruefung fehl, gibt es keinen unverschluesselten Retry und
 keine gespeicherte Zustellbestaetigung. Der Transport nutzt mindestens TLS 1.2.
