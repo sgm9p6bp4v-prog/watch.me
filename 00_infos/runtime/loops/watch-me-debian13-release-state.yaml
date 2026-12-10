@@ -1,5 +1,5 @@
 sprint: watch-me-debian13-release
-status: in_progress
+status: complete
 objective: Publish the current version and an offline Debian 13 amd64 test release, coexisting with ping.me through existing Nginx.
 branch: codex/seed-endpoint-layout
 baseline_commit: 2fa2ea2
@@ -21,7 +21,20 @@ checks:
   regressions: 451_existing_python_plus_16_release_tests_passed_80_javascript_tests_passed
   scoped_review: five_release_builder_findings_fixed_and_regression_tested
   packaged_runtime_smoke: verified_on_mac_host_runtime_HTTP_WebSocket_poller_restart_persistence_fresh_migrations
-  release_publication: pending
+  release_publication: verified_published_prerelease_three_assets_remote_digest_matches_local
   actual_debian_install: not_run_no_remote_access
-next_actions:
-  - Publish a prerelease with checksums and installation guide.
+next_actions: []
+evidence:
+  report: 90_reports/watch-me-debian13-release-2026-12-10.md
+  release: https://github.com/sgm9p6bp4v-prog/watch.me/releases/tag/v0.1.0-rc.1
+  release_commit: 3762e9625b82e79bfd0471d4ed61dec125dfa4e7
+  remote_tag_verified: 3762e9625b82e79bfd0471d4ed61dec125dfa4e7
+  bundle_sha256: bfc8e23d6ae65ad1f87d4c6b2dd9277352660cd6a591e039698ce2e139523d7a
+  bundle_bytes: 51291612
+  bundle_internal_manifest: 95_files_verified_34_wheels_no_live_data
+  github_assets: 3_published_not_draft_prerelease_true
+residual_acceptance:
+  - Native Debian install, systemd and Nginx validation must run on the Lenovo; not claimed completed.
+  - Operator must add the DNS A record and Nginx virtual host without changing ping.me.
+  - Temporary unauthenticated HTTP LAN exposure is user-approved, not the final security design.
+  - Inventory and Mailpit configuration migration remain separate private steps.
