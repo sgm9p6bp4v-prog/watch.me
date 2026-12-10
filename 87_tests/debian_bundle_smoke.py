@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -72,14 +73,15 @@ def main(archive_path: Path) -> None:
                     assert snapshot["devices"] == [] and snapshot["seeds"] == []
                     assert snapshot["storage"]["backend"] == "database"
                     assert b"watch.me" in request("/")
-                    assert request("/app.js")
+                    assert request("/assets/app.js")
                     with connect(f"ws://127.0.0.1:{port}/ws/events", origin="http://watchme.lan",
                                  proxy=None, open_timeout=5) as websocket:
                         assert json.loads(websocket.recv(timeout=5))["type"] == "connected"
                     if iteration == 0:
                         request("/api/mac-labels", {"mac": "02:00:00:00:00:01", "name": "Release smoke fixture"})
                     else:
-                        assert snapshot["mac_labels"]["02:00:00:00:00:01"]["name"] == "Release smoke fixture"
+                        assert any(label["mac"] == "02:00:00:00:00:01" and label["name"] == "Release smoke fixture"
+                                   for label in snapshot["mac_labels"].values())
                 finally:
                     process.send_signal(signal.SIGTERM)
                     try:
@@ -88,7 +90,13 @@ def main(archive_path: Path) -> None:
                         process.kill()
                         process.wait(timeout=5)
                         raise AssertionError("Packaged service did not shut down cleanly")
-                assert process.returncode == 0
+                log.seek(0)
+                shutdown_log = log.read()
+                # Uvicorn re-raises a handled Unix SIGTERM after completing shutdown.
+                assert process.returncode in {0, -signal.SIGTERM}, shutdown_log
+                assert "Application shutdown complete." in shutdown_log, shutdown_log
+            with sqlite3.connect(persistent / "watch.me.db") as database:
+                assert database.execute("select status from poller_runtime where key='external'").fetchone() == ("stopped",)
         assert (persistent / "watch.me.db").is_file()
         assert (persistent / "watch.me_master.key").stat().st_mode & 0o777 == 0o600
         print("PASS: packaged sources, fresh migrations, live empty inventory, HTTP/watchme.lan, WebSocket, "
