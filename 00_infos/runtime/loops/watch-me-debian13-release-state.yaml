@@ -1,0 +1,26 @@
+sprint: watch-me-debian13-release
+status: in_progress
+objective: Publish the current version and an offline Debian 13 amd64 test release, coexisting with ping.me through existing Nginx.
+branch: codex/seed-endpoint-layout
+baseline_commit: 2fa2ea2
+infrastructure_note: Referenced infra--ci-cd sprint blueprint is unavailable on this host; this scoped local state records execution.
+decisions:
+  - User approved downloading existing Python dependencies for Debian 13 Intel, without installing them on the Mac.
+  - Existing Nginx and DNS must not be overwritten or reconfigured automatically.
+  - User selected temporary unauthenticated LAN testing; restrict the virtual host to 192.168.0.0/24 and loopback.
+  - Backend binds only to 127.0.0.1:8787; one systemd service supervises the existing poller.
+  - Ship no inventory, SNMP credentials, database or private keys. Fresh installs start empty in live mode.
+  - OS prerequisites are not included in the offline Python bundle.
+orchestration:
+  parent: release builder, dependency closure, regression tests, instructions, GitHub publication
+  worker: first-install script and disjoint systemd/Nginx templates under watch_me/deployment
+checks:
+  baseline_push: verified
+  linux_dependency_closure: verified_34_pinned_wheels_with_target_markers_and_hashes
+  installer_and_templates: shell_and_embedded_python_syntax_verified_native_systemd_nginx_pending_target
+  regressions: 451_existing_python_plus_16_release_tests_passed_80_javascript_tests_passed
+  release_publication: pending
+  actual_debian_install: not_run_no_remote_access
+next_actions:
+  - Build from the committed snapshot and smoke-test extracted sources with the existing Mac runtime.
+  - Publish a prerelease with checksums and installation guide.
